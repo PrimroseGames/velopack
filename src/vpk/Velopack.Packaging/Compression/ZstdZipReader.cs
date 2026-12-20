@@ -21,7 +21,13 @@ internal static class ZstdZipReader
         uint Crc,
         long CompressedSize,
         long UncompressedSize,
-        long LocalHeaderOffset);
+        long LocalHeaderOffset,
+        ushort VersionMadeBy = 0,
+        uint ExternalAttributes = 0)
+    {
+        /// <summary>Unix permission bits, when the entry was made on a Unix host and records them.</summary>
+        public int? UnixMode => (VersionMadeBy >> 8) == 3 && (ExternalAttributes >> 16) != 0 ? (int) ((ExternalAttributes >> 16) & 0xFFF) : null;
+    }
 
     public static List<CentralEntry> ReadCentralDirectory(string zipFile)
     {
@@ -82,6 +88,8 @@ internal static class ZstdZipReader
             }
 
             var rec = cd.AsSpan(p);
+            ushort madeBy = BinaryPrimitives.ReadUInt16LittleEndian(rec[4..]);
+            uint externalAttributes = BinaryPrimitives.ReadUInt32LittleEndian(rec[38..]);
             ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(rec[8..]);
             ushort method = BinaryPrimitives.ReadUInt16LittleEndian(rec[10..]);
             uint crc = BinaryPrimitives.ReadUInt32LittleEndian(rec[16..]);
@@ -110,7 +118,7 @@ internal static class ZstdZipReader
             }
 
             if (csize < 0 || usize < 0 || offset < 0 || offset >= length) throw new InvalidDataException($"Invalid sizes for zip entry '{name}'.");
-            entries.Add(new CentralEntry(name, flags, method, crc, csize, usize, offset));
+            entries.Add(new CentralEntry(name, flags, method, crc, csize, usize, offset, madeBy, externalAttributes));
             p += 46 + nameLen + extraLen + commentLen;
         }
 
@@ -231,9 +239,10 @@ internal static class ZstdZipReader
         DecodeEntry(zip, entry, output);
     }
 
-    private static void DecodeEntry(FileStream zip, CentralEntry entry, Stream output)
+    /// <summary>Offset of the entry's compressed bytes, read from its local header.</summary>
+    internal static long GetDataOffset(FileStream zip, CentralEntry entry)
     {
-        var header = new byte[30];
+        Span<byte> header = stackalloc byte[30];
         zip.Position = entry.LocalHeaderOffset;
         zip.ReadExactly(header);
         if (BinaryPrimitives.ReadUInt32LittleEndian(header) != 0x04034b50) {
@@ -241,11 +250,15 @@ internal static class ZstdZipReader
         }
 
         long dataStart = entry.LocalHeaderOffset + 30
-                         + BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(26))
-                         + BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(28));
+                         + BinaryPrimitives.ReadUInt16LittleEndian(header[26..])
+                         + BinaryPrimitives.ReadUInt16LittleEndian(header[28..]);
         if (dataStart + entry.CompressedSize > zip.Length) throw new InvalidDataException($"Zip entry '{entry.Name}' is truncated.");
+        return dataStart;
+    }
 
-        zip.Position = dataStart;
+    internal static void DecodeEntry(FileStream zip, CentralEntry entry, Stream output)
+    {
+        zip.Position = GetDataOffset(zip, entry);
         using var raw = new BoundedReadStream(zip, entry.CompressedSize);
         using Stream decoder = entry.Method switch {
             ZstdZip.MethodStored => raw,

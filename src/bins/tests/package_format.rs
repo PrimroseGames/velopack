@@ -277,6 +277,13 @@ fn test_deflate_entry_and_store_rules() {
     assert!(!fastzip::is_deflate_entry("lib/app/FormatApp.exe"));
     assert!(!fastzip::is_deflate_entry("lib/app/sub/Squirrel.exe"));
     assert!(!fastzip::is_deflate_entry("lib/app/sub/sq.version"));
+    assert!(fastzip::is_deflate_entry("lib/app/sq.manifest"));
+    assert!(fastzip::is_deflate_entry("lib/app/sq.delta"));
+    assert!(!fastzip::is_deflate_entry("lib/app/sub/sq.manifest"));
+    assert!(!fastzip::is_deflate_entry("patch/App.exe"));
+    assert!(!fastzip::is_deflate_entry("patch/sub/data.db"));
+    assert!(fastzip::is_patch_entry("patch/sub/data.db"));
+    assert!(!fastzip::is_patch_entry("lib/app/patch/data.db"));
 
     assert!(fastzip::is_worth_compressing(97, 100));
     assert!(!fastzip::is_worth_compressing(98, 100));

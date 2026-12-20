@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.IO.Hashing;
 using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
 using System.Text;
 using Velopack.Util;
 using ZstdSharp;
@@ -30,6 +31,7 @@ internal sealed class ZstdZipWriter
     private readonly long _budget;
     private readonly long _largeEntryCharge;
     private readonly int _largeEntryWorkers;
+    private readonly bool _writeManifest;
 
     private readonly object _gate = new();
     private readonly CancellationTokenSource _failCts;
@@ -40,8 +42,9 @@ internal sealed class ZstdZipWriter
     private string? _tempDir;
 
     public ZstdZipWriter(string outputFile, IReadOnlyList<ZstdZipEntry> entries, ZstdZipWriterOptions options, Action<int>? progress,
-        CancellationToken cancelToken)
+        bool writeManifest, CancellationToken cancelToken)
     {
+        _writeManifest = writeManifest;
         if (options.Level < Compressor.MinCompressionLevel || options.Level > Compressor.MaxCompressionLevel || options.Level == 0) {
             throw new ArgumentOutOfRangeException(nameof(options), $"Zstd level {options.Level} is not supported.");
         }
@@ -69,7 +72,8 @@ internal sealed class ZstdZipWriter
     {
         long totalBytes = 0;
         foreach (var job in _jobs) {
-            job.ExpectedSize = job.Entry.Data?.LongLength ?? (job.Entry.SourcePath != null ? new FileInfo(job.Entry.SourcePath).Length : 0);
+            job.ExpectedSize = job.Entry.RawSource is { } raw ? raw.Entry.CompressedSize
+                : job.Entry.Data?.LongLength ?? (job.Entry.SourcePath != null ? new FileInfo(job.Entry.SourcePath).Length : 0);
             job.Charge = Math.Min(_budget, EstimateCharge(job));
             totalBytes += job.ExpectedSize;
         }
@@ -101,6 +105,7 @@ internal sealed class ZstdZipWriter
                     }
                 }
 
+                if (_writeManifest) central.Add(WriteManifest(output));
                 WriteCentralDirectory(output, central);
                 output.Flush(true);
             }
@@ -129,7 +134,7 @@ internal sealed class ZstdZipWriter
     private long EstimateCharge(Job job)
     {
         var e = job.Entry;
-        if (e.IsDirectory) return 0;
+        if (e.IsDirectory || e.RawSource != null || e.StoredOnly) return 0;
         var size = job.ExpectedSize;
         if (e.Data != null) {
             return size <= int.MaxValue / 2 ? Compressor.GetCompressBound((int) size) : _largeEntryCharge;
@@ -208,10 +213,21 @@ internal sealed class ZstdZipWriter
         var entry = job.Entry;
         bool deflate = ZstdZip.RequiresDeflate(entry.Name);
 
+        if (entry.RawSource is { } raw) {
+            ValidateRawMethod(raw.Entry, deflate);
+            job.Method = raw.Entry.Method;
+            job.Crc = raw.Entry.Crc;
+            job.CompressedSize = raw.Entry.CompressedSize;
+            job.UncompressedSize = raw.Entry.UncompressedSize;
+            return;
+        }
+
         if (entry.IsDirectory) {
             SetResult(job, deflate ? ZstdZip.MethodDeflate : ZstdZip.MethodStored, deflate ? EmptyDeflate : [], 0, false, 0, 0);
             return;
         }
+
+        job.InManifest = _writeManifest && entry.Name.StartsWith("lib/app/", StringComparison.Ordinal);
 
         if (entry.Data != null) {
             if (entry.Data.LongLength > int.MaxValue / 2) throw new ArgumentException($"In-memory entry '{entry.Name}' is too large.");
@@ -222,6 +238,11 @@ internal sealed class ZstdZipWriter
         using var source = new FileStream(entry.SourcePath!, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
         var length = source.Length;
         if (length != job.ExpectedSize) throw ChangedWhilePackaging(entry);
+
+        if (entry.StoredOnly) {
+            StoreFromSource(job, source, length);
+            return;
+        }
 
         if (length > _options.LargeEntryThreshold) {
             CompressToTempFile(job, source, length, deflate);
@@ -244,6 +265,7 @@ internal sealed class ZstdZipWriter
     {
         try {
             var crc = Crc32.HashToUInt32(input.AsSpan(0, length));
+            if (job.InManifest) job.Sha256 = SHA256.HashData(input.AsSpan(0, length));
 
             if (deflate) {
                 if (length == 0) {
@@ -291,6 +313,7 @@ internal sealed class ZstdZipWriter
         var tempFile = Path.Combine(GetTempDir(), job.Index.ToString() + ".tmp");
         job.TempFile = tempFile;
         var crc = new Crc32();
+        using var sha = job.InManifest ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
         var buffer = ArrayPool<byte>.Shared.Rent(IoChunk);
         long read = 0;
         bool abandoned = false;
@@ -315,6 +338,7 @@ internal sealed class ZstdZipWriter
                         read += n;
                         if (read > length) throw ChangedWhilePackaging(job.Entry);
                         crc.Append(buffer.AsSpan(0, n));
+                        sha?.AppendData(buffer, 0, n);
                         if (abandoned) continue;
                         encoder.Write(buffer, 0, n);
                         // zstd output already past the stored threshold: finish reading for the CRC only
@@ -330,6 +354,7 @@ internal sealed class ZstdZipWriter
 
         if (read != length) throw ChangedWhilePackaging(job.Entry);
         var crcValue = crc.GetCurrentHashAsUInt32();
+        if (sha != null) job.Sha256 = sha.GetHashAndReset();
 
         if (deflate) {
             SetTempResult(job, ZstdZip.MethodDeflate, compressedLength, crcValue, length);
@@ -343,6 +368,60 @@ internal sealed class ZstdZipWriter
             job.Crc = crcValue;
             job.UncompressedSize = length;
             job.CompressedSize = length;
+        }
+    }
+
+    private void StoreFromSource(Job job, FileStream source, long length)
+    {
+        var crc = new Crc32();
+        var buffer = ArrayPool<byte>.Shared.Rent(IoChunk);
+        long read = 0;
+        try {
+            int n;
+            while ((n = source.Read(buffer, 0, buffer.Length)) > 0) {
+                _failCts.Token.ThrowIfCancellationRequested();
+                read += n;
+                if (read > length) throw ChangedWhilePackaging(job.Entry);
+                crc.Append(buffer.AsSpan(0, n));
+            }
+        } finally {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        if (read != length) throw ChangedWhilePackaging(job.Entry);
+        job.StoreFromSource = true;
+        job.Method = ZstdZip.MethodStored;
+        job.Crc = crc.GetCurrentHashAsUInt32();
+        job.UncompressedSize = length;
+        job.CompressedSize = length;
+    }
+
+    private static void ValidateRawMethod(ZstdZipReader.CentralEntry entry, bool deflate)
+    {
+        if ((entry.Flags & 1) != 0) throw new InvalidDataException($"Zip entry '{entry.Name}' is encrypted.");
+        bool ok = deflate
+            ? entry.Method == ZstdZip.MethodDeflate
+            : entry.Method == ZstdZip.MethodZstd || entry.Method == ZstdZip.MethodStored;
+        if (!ok) throw new InvalidDataException($"Zip entry '{entry.Name}' uses compression method {entry.Method}, which a package entry of that name may not use.");
+    }
+
+    private CentralRecord WriteManifest(FileStream output)
+    {
+        var files = new List<SqManifestEntry>();
+        foreach (var job in _jobs) {
+            if (!job.InManifest) continue;
+            var hash = job.Sha256 ?? throw new InvalidOperationException($"No hash was taken for '{job.Entry.Name}'.");
+            files.Add(new SqManifestEntry(job.Entry.Name.Substring("lib/app/".Length), job.UncompressedSize, SqManifest.ToHex(hash)));
+        }
+
+        var manifest = SqManifest.Create(files);
+        var manifestJob = new Job(_jobs.Length, ZstdZipEntry.FromBytes(SqManifest.EntryName, manifest.Bytes));
+        using var state = new WorkerState(_options.Level);
+        try {
+            CompressInMemory(manifestJob, state, manifest.Bytes, manifest.Bytes.Length, false, ZstdZip.RequiresDeflate(SqManifest.EntryName));
+            return WriteEntry(output, manifestJob);
+        } finally {
+            ReleaseJob(manifestJob);
         }
     }
 
@@ -415,7 +494,11 @@ internal sealed class ZstdZipWriter
         }
 
         var dataStart = output.Position;
-        if (job.Buffer != null) {
+        if (job.Entry.RawSource is { } raw) {
+            using var zip = new FileStream(raw.ZipFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+            zip.Position = ZstdZipReader.GetDataOffset(zip, raw.Entry);
+            CopyExactly(zip, output, raw.Entry.CompressedSize, null);
+        } else if (job.Buffer != null) {
             output.Write(job.Buffer, 0, (int) job.CompressedSize);
         } else if (job.TempFile != null) {
             using var temp = new FileStream(job.TempFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
@@ -572,6 +655,8 @@ internal sealed class ZstdZipWriter
         public bool BufferPooled;
         public string? TempFile;
         public bool StoreFromSource;
+        public bool InManifest;
+        public byte[]? Sha256;
     }
 
     private sealed class WorkerState(int level) : IDisposable

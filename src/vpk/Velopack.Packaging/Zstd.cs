@@ -14,13 +14,18 @@ public class Zstd
         _zstdExe = zstdExe;
     }
 
+    /// <summary>True if a file of this size is small enough to patch from.</summary>
+    public static bool CanPatchFrom(long oldFileSize) => FIO_highbit64(oldFileSize) + 1 <= MaxWindowLog;
+
+    private const int MaxWindowLog = 30;
+
     public void CreatePatch(string oldFile, string newFile, string outputFile, DeltaMode mode)
     {
         if (mode == DeltaMode.None)
             throw new ArgumentException("DeltaMode.None is not supported.", nameof(mode));
 
         var windowLog = FIO_highbit64(new FileInfo(oldFile).Length) + 1;
-        if (windowLog > 30) {
+        if (windowLog > MaxWindowLog) {
             throw new UserInfoException(
                 $"The file '{Path.GetFileName(oldFile)}' is too large for delta compression. You can disable delta generation using '--delta none'.");
         }
@@ -113,7 +118,7 @@ public class Zstd
         return path.All(c => c < 128);
     }
 
-    private int FIO_highbit64(long v)
+    private static int FIO_highbit64(long v)
     {
         int count = 0;
         v >>= 1;

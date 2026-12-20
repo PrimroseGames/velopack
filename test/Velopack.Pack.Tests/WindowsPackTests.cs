@@ -282,68 +282,31 @@ public class WindowsPackTests
         await PackTestApp(id, "2.0.0", "version 2 test", releaseDir, logger, true);
         await PackTestApp(id, "3.0.0", "version 3 test", releaseDir, logger);
 
-        // did a zsdiff get created for the changed file in our v2 update? (test_string.txt is the
-        // only file that differs between versions now that the test string is not compiled in)
-        var deltaPath = Path.Combine(releaseDir, $"{id}-2.0.0-delta.nupkg");
-        Assert.True(File.Exists(deltaPath));
-        using var _2 = TempUtil.GetTempDirectory(out var extractDir);
-        ZstdZip.ExtractToDirectory(logger.ToVelopackLogger(), deltaPath, extractDir);
-        var extractStringDiff = Path.Combine(extractDir, "lib", "app", "test_string.txt.zsdiff");
-        var extractStringShasum = Path.Combine(extractDir, "lib", "app", "test_string.txt.shasum");
-        Assert.True(File.Exists(extractStringDiff));
-        Assert.True(new FileInfo(extractStringDiff).Length > 0);
-        Assert.True(File.Exists(extractStringShasum));
-        Assert.True(new FileInfo(extractStringShasum).Length > 0);
+        // test_string.txt and sq.version are the only files that differ between versions; v2 adds NewFile.txt
+        static string[] AppEntries(string pkg)
+        {
+            using var zip = System.IO.Compression.ZipFile.OpenRead(pkg);
+            return zip.Entries.Select(e => e.FullName).Where(n => n.StartsWith("lib/") || n.StartsWith("patch/")).ToArray();
+        }
 
-        // unchanged files get zero-length dummy .diff markers
-        var extractDllDiff = Path.Combine(extractDir, "lib", "app", "TestApp.dll.diff");
-        Assert.True(File.Exists(extractDllDiff));
-        Assert.True(new FileInfo(extractDllDiff).Length == 0);
-        var extractAppDiff = Path.Combine(extractDir, "lib", "app", "TestApp.exe.diff");
-        Assert.True(File.Exists(extractAppDiff));
-        Assert.True(new FileInfo(extractAppDiff).Length == 0);
+        var deltaV2 = Path.Combine(releaseDir, $"{id}-2.0.0-delta.nupkg");
+        var entriesV2 = AppEntries(deltaV2);
+        Assert.Contains("lib/app/NewFile.txt", entriesV2);
+        Assert.Contains("lib/app/sq.version", entriesV2);
+        Assert.Contains("lib/app/sq.delta", entriesV2);
+        Assert.True(entriesV2.Contains("lib/app/test_string.txt") || entriesV2.Contains("patch/test_string.txt"));
+        Assert.DoesNotContain("lib/app/TestApp.dll", entriesV2);
+        Assert.DoesNotContain("lib/app/TestApp.exe", entriesV2);
+        Assert.Equal(SqManifest.EntryName, entriesV2[^1]);
+        Assert.Equal(
+            SqManifest.ReadFromPackage(Path.Combine(releaseDir, $"{id}-2.0.0-full.nupkg"))!.Bytes,
+            SqManifest.ReadFromPackage(deltaV2)!.Bytes);
 
-        // new file should exist but not have shasum
-        var extractNewFile = Path.Combine(extractDir, "lib", "app", "NewFile.txt");
-        Assert.True(File.Exists(extractNewFile));
-        Assert.True(new FileInfo(extractNewFile).Length > 0);
-        var extractNewFileShasum = Path.Combine(extractDir, "lib", "app", "NewFile.txt.shasum");
-        Assert.False(File.Exists(extractNewFileShasum));
-
-        // apply delta and check package
-        var output = Path.Combine(releaseDir, "delta.patched");
-        new DeltaPatchCommandRunner(logger, new BasicConsole(logger, new VelopackDefaults(false))).Run(
-            new DeltaPatchOptions {
-                BasePackage = Path.Combine(releaseDir, $"{id}-1.0.0-full.nupkg"),
-                OutputFile = output,
-                PatchFiles = [new FileInfo(deltaPath)],
-            }).GetAwaiterResult();
-
-        // are the packages the same?
-        Assert.True(File.Exists(output));
-        var v2 = Path.Combine(releaseDir, $"{id}-2.0.0-full.nupkg");
-        var f1 = File.ReadAllBytes(output);
-        var f2 = File.ReadAllBytes(v2);
-        Assert.True(new ReadOnlySpan<byte>(f1).SequenceEqual(new ReadOnlySpan<byte>(f2)));
-        Assert.True(DeltaPackageBuilder.AreFilesEqualFast(output, v2));
-
-        // can apply multiple deltas, and handle add/removing files?
-        output = Path.Combine(releaseDir, "delta.patched2");
-        var deltav3 = Path.Combine(releaseDir, $"{id}-3.0.0-delta.nupkg");
-        new DeltaPatchCommandRunner(logger, new BasicConsole(logger, new VelopackDefaults(false))).Run(
-            new DeltaPatchOptions {
-                BasePackage = Path.Combine(releaseDir, $"{id}-1.0.0-full.nupkg"),
-                OutputFile = output,
-                PatchFiles = [new FileInfo(deltaPath), new FileInfo(deltav3)],
-            }).GetAwaiterResult();
-
-        // are the packages the same?
-        Assert.True(File.Exists(output));
-        var v3 = Path.Combine(releaseDir, $"{id}-3.0.0-full.nupkg");
-        var f4 = File.ReadAllBytes(output);
-        var f5 = File.ReadAllBytes(v3);
-        Assert.True(new ReadOnlySpan<byte>(f4).SequenceEqual(new ReadOnlySpan<byte>(f5)));
-        Assert.True(DeltaPackageBuilder.AreFilesEqualFast(output, v3));
+        // a removed file is simply absent from the next manifest
+        var deltaV3 = Path.Combine(releaseDir, $"{id}-3.0.0-delta.nupkg");
+        Assert.DoesNotContain(AppEntries(deltaV3), n => n.EndsWith("NewFile.txt"));
+        Assert.False(SqManifest.ReadFromPackage(deltaV3)!.TryGet("NewFile.txt", out _));
+        Assert.True(SqManifest.ReadFromPackage(deltaV2)!.TryGet("NewFile.txt", out _));
     }
 
     internal static async Task PackTestAppVariant(string variant, string id, string version, string testString, string releaseDir, ILogger logger)

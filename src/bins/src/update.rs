@@ -44,6 +44,12 @@ fn root_command() -> Command {
         .arg(arg!(--delta <FILE> "The delta bundle to apply to the base package").required(true).action(ArgAction::Append).value_parser(value_parser!(PathBuf)))
         .arg(arg!(--output <FILE> "The file to create with the patch applied").required(true).value_parser(value_parser!(PathBuf)))
     )
+    .subcommand(Command::new("stage")
+        .about("Builds a new version's app folder from an installed app folder and a chain of delta packages")
+        .arg(arg!(--"old-dir" <DIR> "Installed app folder to build from (absolute path); it is not modified").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(arg!(--delta <FILE> "Delta package (absolute path); repeat in version order").required(true).action(ArgAction::Append).value_parser(value_parser!(PathBuf)))
+        .arg(arg!(--"output-dir" <DIR> "Folder to build the new version in (absolute path); must not exist or be empty").required(true).value_parser(value_parser!(PathBuf)))
+    )
     .arg(arg!(--verbose "Print debug messages to console / log").global(true))
     .arg(arg!(-s --silent "Don't show any prompts / dialogs").global(true))
     .arg(arg!(--rootDir <PATH> "Override the default locator root directory").alias("root").global(true).value_parser(value_parser!(PathBuf)))
@@ -215,6 +221,7 @@ fn main_inner() -> Result<()> {
         "start" => start(location_context, subcommand_matches).map_err(|e| anyhow!("Start error: {}", e)),
         "apply" => apply(location_context, subcommand_matches).map_err(|e| anyhow!("Apply error: {}", e)),
         "patch" => patch(location_context, subcommand_matches).map_err(|e| anyhow!("Patch error: {}", e)),
+        "stage" => stage(subcommand_matches).map_err(|e| anyhow!("Stage error: {:#}", e)),
         _ => bail!("Unknown subcommand '{subcommand}'. Try `--help` for more information."),
     };
 
@@ -256,6 +263,33 @@ fn patch(_context: LocationContext, matches: &ArgMatches) -> Result<()> {
     if let Err(e) = result {
         bail!("Delta error: {}", e);
     }
+    Ok(())
+}
+
+fn stage(matches: &ArgMatches) -> Result<()> {
+    let old_dir = matches.get_one::<PathBuf>("old-dir");
+    let deltas: Vec<&PathBuf> = matches.get_many::<PathBuf>("delta").unwrap_or_default().collect();
+    let output_dir = matches.get_one::<PathBuf>("output-dir");
+
+    info!("Command: Stage");
+    info!("    Old Dir: {:?}", old_dir);
+    info!("    Delta Files: {:?}", deltas);
+    info!("    Output Dir: {:?}", output_dir);
+
+    let (Some(old_dir), Some(output_dir)) = (old_dir, output_dir) else {
+        bail!("Missing required arguments. Please provide --old-dir, --delta, and --output-dir.");
+    };
+    if deltas.is_empty() {
+        bail!("Missing required arguments. Please provide --old-dir, --delta, and --output-dir.");
+    }
+    // the working directory is the updater's own folder by now, so relative paths would resolve against it
+    for path in deltas.iter().copied().chain([old_dir, output_dir]) {
+        if !path.is_absolute() {
+            bail!("{:?} is not an absolute path.", path);
+        }
+    }
+
+    commands::stage(old_dir, &deltas, output_dir)?;
     Ok(())
 }
 

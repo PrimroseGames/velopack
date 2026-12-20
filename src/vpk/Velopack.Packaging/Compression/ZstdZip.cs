@@ -25,6 +25,12 @@ public sealed class ZstdZipEntry
 
     internal bool IsDirectorySymlink { get; private init; }
 
+    /// <summary>Written uncompressed whatever its name.</summary>
+    internal bool StoredOnly { get; private init; }
+
+    /// <summary>An entry of another zip whose compressed bytes are copied as they are.</summary>
+    internal (string ZipFile, ZstdZipReader.CentralEntry Entry)? RawSource { get; private init; }
+
     private ZstdZipEntry(string name, string? sourcePath, byte[]? data, int? unixMode)
     {
         ZstdZip.ValidateEntryName(name);
@@ -58,6 +64,12 @@ public sealed class ZstdZipEntry
 
     internal static ZstdZipEntry Symlink(string name, string target, bool isDirectory, int? unixMode) =>
         new(name, null, Utf8NoBom.GetBytes(target), unixMode) { IsDirectorySymlink = isDirectory };
+
+    internal static ZstdZipEntry StoredFile(string name, string sourcePath) =>
+        new(name, sourcePath ?? throw new ArgumentNullException(nameof(sourcePath)), null, null) { StoredOnly = true };
+
+    internal static ZstdZipEntry Raw(string zipFile, ZstdZipReader.CentralEntry entry) =>
+        new(entry.Name, null, null, entry.UnixMode) { RawSource = (zipFile, entry) };
 }
 
 /// <summary>Options for <see cref="ZstdZip.Write"/>.</summary>
@@ -84,7 +96,8 @@ public sealed class ZstdZipWriterOptions
 
 /// <summary>
 /// Reads and writes package zips whose payload is Zstandard (zip method 93). Entries the C# library reads with
-/// System.IO.Compression stay Deflate: everything outside lib/, plus lib/app/Squirrel.exe and lib/app/sq.version.
+/// System.IO.Compression stay Deflate: everything outside lib/, plus lib/app/Squirrel.exe and lib/app/sq.version. The package's
+/// own text entries, lib/app/sq.manifest and lib/app/sq.delta, are Deflate too.
 /// </summary>
 public static class ZstdZip
 {
@@ -100,11 +113,16 @@ public static class ZstdZip
     internal const ushort MethodDeflate = 8;
     internal const ushort MethodZstd = 93;
 
+    /// <summary>Delta package entry describing the patches, lib/app/sq.delta.</summary>
+    public const string DeltaEntryName = "lib/app/sq.delta";
+
     /// <summary>True if the entry must be Deflate so that System.IO.Compression can read it.</summary>
     public static bool RequiresDeflate(string entryName) =>
         !entryName.StartsWith("lib/", StringComparison.Ordinal)
         || entryName == "lib/app/Squirrel.exe"
-        || entryName == "lib/app/" + CoreUtil.SpecVersionFileName;
+        || entryName == "lib/app/" + CoreUtil.SpecVersionFileName
+        || entryName == SqManifest.EntryName
+        || entryName == DeltaEntryName;
 
     /// <summary>Writes the entries, in the order given, to a new zip at <paramref name="outputFile"/>.</summary>
     public static void Write(string outputFile, IReadOnlyList<ZstdZipEntry> entries, ZstdZipWriterOptions? options = null,
@@ -112,12 +130,34 @@ public static class ZstdZip
     {
         options ??= new ZstdZipWriterOptions();
         logger?.Debug($"Compressing {entries.Count} entries to '{outputFile}' (zstd level {options.Level}, {options.MaxParallelism} threads)...");
-        new ZstdZipWriter(outputFile, entries, options, progress, cancelToken).Run();
+        new ZstdZipWriter(outputFile, entries, options, progress, writeManifest: false, cancelToken).Run();
     }
 
     public static Task WriteAsync(string outputFile, IReadOnlyList<ZstdZipEntry> entries, ZstdZipWriterOptions? options = null,
         Action<int>? progress = null, IVelopackLogger? logger = null, CancellationToken cancelToken = default) =>
         Task.Run(() => Write(outputFile, entries, options, progress, logger, cancelToken), cancelToken);
+
+    /// <summary>
+    /// Writes a full package: the entries in the order given, then lib/app/sq.manifest listing every lib/app/ file with the
+    /// SHA-256 taken while the file was read for compression.
+    /// </summary>
+    public static void WritePackage(string outputFile, IReadOnlyList<ZstdZipEntry> entries, ZstdZipWriterOptions? options = null,
+        Action<int>? progress = null, IVelopackLogger? logger = null, CancellationToken cancelToken = default)
+    {
+        if (entries.Any(e => e.Name == SqManifest.EntryName)) {
+            throw new ArgumentException($"'{SqManifest.EntryName}' is written by the packager and must not be given as an entry.", nameof(entries));
+        }
+
+        if (entries.Any(e => e.RawSource != null)) throw new ArgumentException("A full package is written from files and bytes only.", nameof(entries));
+
+        options ??= new ZstdZipWriterOptions();
+        logger?.Debug($"Compressing {entries.Count} entries to '{outputFile}' (zstd level {options.Level}, {options.MaxParallelism} threads)...");
+        new ZstdZipWriter(outputFile, entries, options, progress, writeManifest: true, cancelToken).Run();
+    }
+
+    public static Task WritePackageAsync(string outputFile, IReadOnlyList<ZstdZipEntry> entries, ZstdZipWriterOptions? options = null,
+        Action<int>? progress = null, IVelopackLogger? logger = null, CancellationToken cancelToken = default) =>
+        Task.Run(() => WritePackage(outputFile, entries, options, progress, logger, cancelToken), cancelToken);
 
     /// <summary>Zips a directory the way a package is laid out: symlinks become '.__symlink' entries, empty directories get entries.</summary>
     public static void CreateFromDirectory(string outputFile, string directory, ZstdZipWriterOptions? options = null,

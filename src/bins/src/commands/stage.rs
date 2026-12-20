@@ -1,0 +1,755 @@
+use crate::shared::fastzip::PositionedFile;
+use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt, fs,
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Condvar, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use velopack::file_manifest::{
+    validate_relative_path, DeltaHeader, FileEntry, FileManifest, Sha256Hash, APP_ENTRY_PREFIX, DELTA_ENTRY_NAME, MANIFEST_ENTRY_NAME,
+    MANIFEST_FILE_NAME, PATCH_ENTRY_PREFIX,
+};
+use walkdir::WalkDir;
+use zip::ZipArchive;
+
+const IO_BUFFER: usize = 1024 * 1024;
+
+/// Patches running at once hold at most this much base and output window in memory, unless one alone needs more.
+const PATCH_MEMORY_BUDGET: u64 = 1024 * 1024 * 1024;
+
+/// What a stage did.
+#[derive(Debug, Default, Clone)]
+pub struct StageSummary {
+    pub files: usize,
+    pub copied: usize,
+    pub extracted: usize,
+    pub patched: usize,
+    pub skipped: Vec<String>,
+    pub bytes_written: u64,
+    pub elapsed: Duration,
+}
+
+impl fmt::Display for StageSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} files: {} copied, {} extracted, {} patched, {} skipped; {} bytes written in {:.2}s",
+            self.files,
+            self.copied,
+            self.extracted,
+            self.patched,
+            self.skipped.len(),
+            self.bytes_written,
+            self.elapsed.as_secs_f64()
+        )
+    }
+}
+
+/// Builds the folder of the version the last delta leads to in `output_dir`, from an installed app folder
+/// (`old_dir`) and a chain of delta packages in version order. Every written file is checked against the final
+/// manifest. `output_dir` must not exist or be empty; on failure everything written to it is removed.
+pub fn stage<P: AsRef<Path>>(old_dir: &Path, deltas: &[P], output_dir: &Path) -> Result<StageSummary> {
+    let started = Instant::now();
+    if deltas.is_empty() {
+        bail!("No delta packages were given.");
+    }
+    if !old_dir.is_dir() {
+        bail!("Old app folder {:?} does not exist.", old_dir);
+    }
+    check_output_dir(old_dir, output_dir)?;
+
+    let chain = Chain::load(old_dir, deltas)?;
+    let plan = chain.plan()?;
+
+    let created = !output_dir.exists();
+    fs::create_dir_all(output_dir).with_context(|| format!("Failed to create {:?}", output_dir))?;
+    let result = execute(&chain, &plan, output_dir);
+    if result.is_err() {
+        let removed = if created {
+            remove_dir_all::remove_dir_all(output_dir)
+        } else {
+            remove_dir_all::remove_dir_contents(output_dir)
+        };
+        if let Err(e) = removed {
+            error!("Failed to remove the partial output in {:?}: {}", output_dir, e);
+        }
+    }
+    let mut summary = result?;
+    summary.elapsed = started.elapsed();
+    info!("Staged {:?}: {}", output_dir, summary);
+    Ok(summary)
+}
+
+fn check_output_dir(old_dir: &Path, output_dir: &Path) -> Result<()> {
+    if output_dir.exists() {
+        if !output_dir.is_dir() {
+            bail!("Output {:?} exists and is not a folder.", output_dir);
+        }
+        if fs::read_dir(output_dir)?.next().is_some() {
+            bail!("Output folder {:?} is not empty.", output_dir);
+        }
+    }
+    let old = fs::canonicalize(old_dir)?;
+    let out = canonicalize_existing_prefix(output_dir)?;
+    if out.starts_with(&old) || old.starts_with(&out) {
+        bail!("Output folder {:?} overlaps the old app folder {:?}.", output_dir, old_dir);
+    }
+    Ok(())
+}
+
+/// Canonicalizes the deepest existing ancestor of a path that may not exist yet, then appends the rest.
+fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        rest.push(
+            existing
+                .file_name()
+                .ok_or_else(|| anyhow!("{:?} has no existing ancestor", path))?
+                .to_owned(),
+        );
+        existing = existing.parent().ok_or_else(|| anyhow!("{:?} has no existing ancestor", path))?;
+    }
+    let mut out = fs::canonicalize(existing)?;
+    for part in rest.into_iter().rev() {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+fn join_relative(root: &Path, relative: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for segment in relative.split('/') {
+        path.push(segment);
+    }
+    path
+}
+
+/// Files an installed app folder does not hold even though the package lists them: the updater lives at the
+/// install root as Update.exe, and launcher stubs are written to the install root without their suffix.
+fn is_not_installed(path: &str) -> bool {
+    path == "Squirrel.exe" || path.ends_with("_ExecutionStub.exe")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CarriedKind {
+    Whole,
+    Patch,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Carried {
+    kind: CarriedKind,
+    index: usize,
+}
+
+struct Delta {
+    path: PathBuf,
+    archive: ZipArchive<PositionedFile>,
+    manifest: FileManifest,
+    manifest_bytes: Vec<u8>,
+    carried: HashMap<String, Carried>,
+}
+
+impl Delta {
+    fn load(path: &Path) -> Result<Self> {
+        let archive = ZipArchive::new(PositionedFile::open(path)?)?;
+        if archive.has_duplicate_names() {
+            bail!("has duplicate entry names");
+        }
+        let manifest_bytes = read_named_entry(&archive, MANIFEST_ENTRY_NAME)?;
+        let manifest = FileManifest::parse(&manifest_bytes)?;
+
+        let mut carried = HashMap::new();
+        for index in 0..archive.len() {
+            let entry = archive.by_index_data(index)?;
+            let name = entry.name()?.into_owned();
+            if entry.is_dir() || name.ends_with('/') || name == MANIFEST_ENTRY_NAME || name == DELTA_ENTRY_NAME {
+                continue;
+            }
+            let (kind, relative) = if let Some(r) = name.strip_prefix(APP_ENTRY_PREFIX) {
+                (CarriedKind::Whole, r)
+            } else if let Some(r) = name.strip_prefix(PATCH_ENTRY_PREFIX) {
+                (CarriedKind::Patch, r)
+            } else if name.starts_with("lib/") {
+                bail!("has an unexpected entry '{name}'");
+            } else {
+                continue;
+            };
+            validate_relative_path(relative).with_context(|| format!("entry '{name}'"))?;
+            let listed = manifest
+                .get(relative)
+                .ok_or_else(|| anyhow!("carries '{name}', which its manifest does not list"))?;
+            if kind == CarriedKind::Whole && entry.size() != listed.size {
+                bail!("entry '{name}' is {} bytes, its manifest says {}", entry.size(), listed.size);
+            }
+            if kind == CarriedKind::Patch && (relative == "Squirrel.exe" || relative == "sq.version") {
+                bail!("patches '{relative}', which is only ever carried whole");
+            }
+            if carried.insert(relative.to_string(), Carried { kind, index }).is_some() {
+                bail!("carries '{relative}' more than once");
+            }
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            archive,
+            manifest,
+            manifest_bytes,
+            carried,
+        })
+    }
+}
+
+fn read_named_entry(archive: &ZipArchive<PositionedFile>, name: &str) -> Result<Vec<u8>> {
+    let index = archive.index_for_name(name).ok_or_else(|| anyhow!("has no '{name}'"))?;
+    let mut archive = archive.clone();
+    let mut entry = archive.by_index(index)?;
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Where a version of a file comes from.
+#[derive(Debug)]
+enum Source {
+    Old,
+    Whole { delta: usize, index: usize },
+    Patch { delta: usize, index: usize, base: Box<Source> },
+}
+
+impl Source {
+    fn patch_depth(&self) -> usize {
+        match self {
+            Source::Patch { base, .. } => 1 + base.patch_depth(),
+            _ => 0,
+        }
+    }
+}
+
+struct Job<'a> {
+    entry: &'a FileEntry,
+    source: Source,
+    /// Bytes of base and output a patch chain holds in memory at its peak.
+    patch_memory: u64,
+}
+
+struct Plan<'a> {
+    jobs: Vec<Job<'a>>,
+    skipped: Vec<String>,
+}
+
+struct Chain {
+    old_dir: PathBuf,
+    old_manifest: Option<FileManifest>,
+    deltas: Vec<Delta>,
+}
+
+impl Chain {
+    fn load<P: AsRef<Path>>(old_dir: &Path, delta_paths: &[P]) -> Result<Self> {
+        let mut deltas = Vec::with_capacity(delta_paths.len());
+        let mut headers = Vec::with_capacity(delta_paths.len());
+        for path in delta_paths {
+            let path = path.as_ref();
+            let delta = Delta::load(path).with_context(|| format!("Delta package {:?}", path))?;
+            let header_bytes = read_named_entry(&delta.archive, DELTA_ENTRY_NAME).with_context(|| format!("Delta package {:?}", path))?;
+            headers.push(DeltaHeader::parse(&header_bytes).with_context(|| format!("Delta package {:?}", path))?);
+            deltas.push(delta);
+        }
+
+        let old_manifest_path = old_dir.join(MANIFEST_FILE_NAME);
+        let old_manifest = if old_manifest_path.is_file() {
+            let bytes = fs::read(&old_manifest_path)?;
+            let hash = Sha256Hash::of(&bytes);
+            if hash != headers[0].base_manifest_sha256 {
+                bail!(
+                    "Delta package {:?} applies to the version whose manifest hashes to {}, but the installed manifest hashes to {}.",
+                    deltas[0].path,
+                    headers[0].base_manifest_sha256,
+                    hash
+                );
+            }
+            Some(FileManifest::parse(&bytes).with_context(|| format!("Installed manifest {:?}", old_manifest_path))?)
+        } else {
+            info!("{:?} has no {}; the base of the first delta is not checked.", old_dir, MANIFEST_FILE_NAME);
+            None
+        };
+
+        for i in 1..deltas.len() {
+            let previous = Sha256Hash::of(&deltas[i - 1].manifest_bytes);
+            if headers[i].base_manifest_sha256 != previous {
+                bail!(
+                    "Delta package {:?} does not follow {:?}: its base manifest hashes to {}, the previous delta's to {}.",
+                    deltas[i].path,
+                    deltas[i - 1].path,
+                    headers[i].base_manifest_sha256,
+                    previous
+                );
+            }
+        }
+
+        Ok(Self {
+            old_dir: old_dir.to_path_buf(),
+            old_manifest,
+            deltas,
+        })
+    }
+
+    fn final_manifest(&self) -> &FileManifest {
+        &self.deltas.last().unwrap().manifest
+    }
+
+    /// The manifest of a version: 0 is the installed one, `k` the one delta `k - 1` leads to.
+    fn manifest_at(&self, version: usize) -> Option<&FileManifest> {
+        if version == 0 {
+            self.old_manifest.as_ref()
+        } else {
+            Some(&self.deltas[version - 1].manifest)
+        }
+    }
+
+    fn plan(&self) -> Result<Plan<'_>> {
+        let final_manifest = self.final_manifest();
+        check_no_case_collisions(final_manifest)?;
+
+        let mut jobs = Vec::with_capacity(final_manifest.entries().len());
+        let mut skipped = Vec::new();
+        for entry in final_manifest.entries() {
+            let source = self.resolve(&entry.path, self.deltas.len())?;
+            if let Source::Old = source {
+                let old_path = join_relative(&self.old_dir, &entry.path);
+                match fs::metadata(&old_path) {
+                    Ok(meta) if meta.is_file() => {
+                        if meta.len() != entry.size {
+                            bail!(
+                                "Installed file '{}' is {} bytes, the new version expects it unchanged at {} bytes.",
+                                entry.path,
+                                meta.len(),
+                                entry.size
+                            );
+                        }
+                    }
+                    _ if is_not_installed(&entry.path) => {
+                        info!("Skipping '{}': unchanged, and an installed app folder does not hold it.", entry.path);
+                        skipped.push(entry.path.clone());
+                        continue;
+                    }
+                    _ => bail!("Installed file '{}' is missing, and no delta carries it.", entry.path),
+                }
+            }
+            let patch_memory = self.patch_memory(&entry.path, &source)?;
+            jobs.push(Job { entry, source, patch_memory });
+        }
+
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.entry.size));
+        Ok(Plan { jobs, skipped })
+    }
+
+    /// Finds where `path` at `version` comes from, walking back through the deltas.
+    fn resolve(&self, path: &str, version: usize) -> Result<Source> {
+        if version == 0 {
+            return Ok(Source::Old);
+        }
+        let delta = &self.deltas[version - 1];
+        let previous = self.manifest_at(version - 1);
+        match delta.carried.get(path) {
+            Some(Carried {
+                kind: CarriedKind::Whole,
+                index,
+            }) => Ok(Source::Whole {
+                delta: version - 1,
+                index: *index,
+            }),
+            Some(Carried {
+                kind: CarriedKind::Patch,
+                index,
+            }) => {
+                if let Some(previous) = previous {
+                    if previous.get(path).is_none() {
+                        bail!("Delta package {:?} patches '{}', which its base version does not have.", delta.path, path);
+                    }
+                }
+                let base = self.resolve(path, version - 1)?;
+                Ok(Source::Patch {
+                    delta: version - 1,
+                    index: *index,
+                    base: Box::new(base),
+                })
+            }
+            None => {
+                if let Some(previous) = previous {
+                    let now = delta
+                        .manifest
+                        .get(path)
+                        .ok_or_else(|| anyhow!("'{path}' is not listed in {:?}", delta.path))?;
+                    match previous.get(path) {
+                        Some(before) if before.sha256 == now.sha256 && before.size == now.size => {}
+                        Some(_) => bail!("Delta package {:?} changes '{}' but carries nothing for it.", delta.path, path),
+                        None => bail!("Delta package {:?} adds '{}' but does not carry it.", delta.path, path),
+                    }
+                }
+                self.resolve(path, version - 1)
+            }
+        }
+    }
+
+    fn expected_at(&self, path: &str, version: usize) -> Option<&FileEntry> {
+        self.manifest_at(version).and_then(|m| m.get(path))
+    }
+
+    fn size_at(&self, path: &str, version: usize) -> Result<u64> {
+        if let Some(entry) = self.expected_at(path, version) {
+            return Ok(entry.size);
+        }
+        let old_path = join_relative(&self.old_dir, path);
+        Ok(fs::metadata(&old_path)
+            .with_context(|| format!("Installed file '{}', the base of a patch, is missing.", path))?
+            .len())
+    }
+
+    fn patch_memory(&self, path: &str, source: &Source) -> Result<u64> {
+        match source {
+            Source::Patch { delta, base, .. } => {
+                let here = self.size_at(path, *delta)? + self.size_at(path, delta + 1)?;
+                Ok(here.max(self.patch_memory(path, base)?))
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
+/// Paths that differ only in case would land on one file on a case-insensitive file system.
+fn check_no_case_collisions(manifest: &FileManifest) -> Result<()> {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return Ok(());
+    }
+    let mut seen = HashMap::with_capacity(manifest.entries().len());
+    for entry in manifest.entries() {
+        if let Some(other) = seen.insert(entry.path.to_lowercase(), &entry.path) {
+            bail!("The new version lists '{}' and '{}', which are the same file here.", other, entry.path);
+        }
+    }
+    Ok(())
+}
+
+struct MemoryBudget {
+    limit: u64,
+    used: Mutex<u64>,
+    freed: Condvar,
+}
+
+struct MemoryPermit<'a> {
+    budget: &'a MemoryBudget,
+    amount: u64,
+}
+
+impl MemoryBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, amount: u64) -> MemoryPermit<'_> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && *used + amount > self.limit {
+            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += amount;
+        MemoryPermit { budget: self, amount }
+    }
+}
+
+impl Drop for MemoryPermit<'_> {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used -= self.amount;
+        self.budget.freed.notify_all();
+    }
+}
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+    len: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A new file that hashes what is written to it.
+struct OutputFile {
+    writer: BufWriter<HashingWriter<fs::File>>,
+}
+
+impl OutputFile {
+    fn create(path: &Path) -> Result<Self> {
+        let file = fs::File::create(path).with_context(|| format!("Failed to create {:?}", path))?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(IO_BUFFER, HashingWriter::new(file)),
+        })
+    }
+
+    fn finish(self) -> Result<(Sha256Hash, u64)> {
+        let hashing = self.writer.into_inner().map_err(|e| e.into_error())?;
+        let hash: [u8; 32] = hashing.hasher.finalize().into();
+        Ok((Sha256Hash(hash), hashing.len))
+    }
+}
+
+fn verify(path: &str, expected: &FileEntry, hash: Sha256Hash, len: u64, what: &str) -> Result<()> {
+    if len != expected.size {
+        bail!("{} '{}' is {} bytes, expected {}.", what, path, len, expected.size);
+    }
+    if hash != expected.sha256 {
+        bail!("{} '{}' has SHA-256 {}, expected {}.", what, path, hash, expected.sha256);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Counters {
+    copied: AtomicUsize,
+    extracted: AtomicUsize,
+    patched: AtomicUsize,
+    bytes: AtomicU64,
+    temp_files: AtomicUsize,
+}
+
+struct Executor<'a> {
+    chain: &'a Chain,
+    output_dir: &'a Path,
+    temp_dir: PathBuf,
+    budget: MemoryBudget,
+    counters: Counters,
+}
+
+fn execute(chain: &Chain, plan: &Plan, output_dir: &Path) -> Result<StageSummary> {
+    let final_manifest = chain.final_manifest();
+    let temp_dir = output_dir.join(unused_top_level_name(final_manifest, ".sqstage"));
+    let needs_temp = plan.jobs.iter().any(|j| j.source.patch_depth() > 1);
+    if needs_temp {
+        fs::create_dir(&temp_dir)?;
+    }
+
+    let mut folders = BTreeSet::new();
+    for job in &plan.jobs {
+        if let Some((parent, _)) = job.entry.path.rsplit_once('/') {
+            folders.insert(parent);
+        }
+    }
+    for folder in folders {
+        fs::create_dir_all(join_relative(output_dir, folder))?;
+    }
+
+    let executor = Executor {
+        chain,
+        output_dir,
+        temp_dir,
+        budget: MemoryBudget::new(PATCH_MEMORY_BUDGET),
+        counters: Counters::default(),
+    };
+    plan.jobs.par_iter().try_for_each(|job| executor.run(job))?;
+
+    if needs_temp {
+        fs::remove_dir_all(&executor.temp_dir)?;
+    }
+    fs::write(output_dir.join(MANIFEST_FILE_NAME), &chain.deltas.last().unwrap().manifest_bytes)?;
+    check_output_tree(output_dir, plan)?;
+
+    let c = &executor.counters;
+    Ok(StageSummary {
+        files: plan.jobs.len(),
+        copied: c.copied.load(Ordering::Relaxed),
+        extracted: c.extracted.load(Ordering::Relaxed),
+        patched: c.patched.load(Ordering::Relaxed),
+        skipped: plan.skipped.clone(),
+        bytes_written: c.bytes.load(Ordering::Relaxed),
+        elapsed: Duration::ZERO,
+    })
+}
+
+fn unused_top_level_name(manifest: &FileManifest, stem: &str) -> String {
+    let used: HashSet<&str> = manifest.entries().iter().map(|e| e.path.split('/').next().unwrap()).collect();
+    let mut name = stem.to_string();
+    let mut n = 0;
+    while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) || name.eq_ignore_ascii_case(MANIFEST_FILE_NAME) {
+        n += 1;
+        name = format!("{stem}{n}");
+    }
+    name
+}
+
+/// The output must hold exactly the planned files plus the manifest.
+fn check_output_tree(output_dir: &Path, plan: &Plan) -> Result<()> {
+    let mut expected: HashSet<String> = plan.jobs.iter().map(|j| j.entry.path.clone()).collect();
+    expected.insert(MANIFEST_FILE_NAME.to_string());
+    let mut found = 0usize;
+    for entry in WalkDir::new(output_dir).min_depth(1).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(output_dir)?;
+        let relative = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !entry.file_type().is_file() || !expected.contains(&relative) {
+            bail!("The output holds '{}', which the new version does not list.", relative);
+        }
+        found += 1;
+    }
+    if found != expected.len() {
+        bail!("The output holds {} files, the new version lists {}.", found, expected.len());
+    }
+    Ok(())
+}
+
+impl Executor<'_> {
+    fn run(&self, job: &Job) -> Result<()> {
+        let path = &job.entry.path;
+        let out_path = join_relative(self.output_dir, path);
+        let mut out = OutputFile::create(&out_path)?;
+        match &job.source {
+            Source::Old => {
+                self.copy_unchanged(path, &mut out)
+                    .with_context(|| format!("Failed to copy '{}'", path))?;
+                let (hash, len) = out.finish()?;
+                verify(path, job.entry, hash, len, "Installed file")?;
+                self.counters.copied.fetch_add(1, Ordering::Relaxed);
+            }
+            Source::Whole { delta, index } => {
+                self.extract(*delta, *index, &mut out.writer)
+                    .with_context(|| format!("Failed to extract '{}'", path))?;
+                let (hash, len) = out.finish()?;
+                verify(path, job.entry, hash, len, "Extracted file")?;
+                self.counters.extracted.fetch_add(1, Ordering::Relaxed);
+            }
+            Source::Patch { delta, index, base } => {
+                let _permit = self.budget.acquire(job.patch_memory);
+                let dict = self.materialize(path, base, *delta)?;
+                self.apply_patch(*delta, *index, &dict, job.entry.size, &mut out.writer)
+                    .with_context(|| format!("Failed to patch '{}'", path))?;
+                drop(dict);
+                let (hash, len) = out.finish()?;
+                verify(path, job.entry, hash, len, "Patched file")?;
+                self.counters.patched.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.counters.bytes.fetch_add(job.entry.size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Copies an unchanged installed file into the output; the one place to switch to linking.
+    fn copy_unchanged(&self, path: &str, out: &mut OutputFile) -> Result<()> {
+        let mut source = fs::File::open(join_relative(&self.chain.old_dir, path))?;
+        io::copy(&mut source, &mut out.writer)?;
+        Ok(())
+    }
+
+    fn extract<W: Write>(&self, delta: usize, index: usize, out: &mut W) -> Result<u64> {
+        let mut archive = self.chain.deltas[delta].archive.clone();
+        let mut entry = archive.by_index(index)?;
+        Ok(io::copy(&mut entry, out)?)
+    }
+
+    fn apply_patch<W: Write>(&self, delta: usize, index: usize, dict: &[u8], output_size: u64, out: &mut W) -> Result<u64> {
+        let mut archive = self.chain.deltas[delta].archive.clone();
+        let entry = archive.by_index(index)?;
+        let mut decoder = zstd::stream::read::Decoder::with_ref_prefix(BufReader::with_capacity(IO_BUFFER, entry), dict)?;
+        decoder.window_log_max(patch_window_log_max(dict.len() as u64, output_size))?;
+        Ok(io::copy(&mut decoder, out)?)
+    }
+
+    /// Reads `path` as it is at `version` into memory, to serve as a patch's base, checking it where its hash is known.
+    fn materialize(&self, path: &str, source: &Source, version: usize) -> Result<Vec<u8>> {
+        let expected = self.chain.expected_at(path, version);
+        match source {
+            Source::Old => {
+                let bytes = fs::read(join_relative(&self.chain.old_dir, path))
+                    .with_context(|| format!("Failed to read installed file '{}', the base of a patch", path))?;
+                if let Some(expected) = expected {
+                    verify(path, expected, Sha256Hash::of(&bytes), bytes.len() as u64, "Installed file")?;
+                }
+                Ok(bytes)
+            }
+            Source::Whole { delta, index } => {
+                let mut bytes = Vec::with_capacity(expected.map_or(0, |e| e.size as usize));
+                self.extract(*delta, *index, &mut bytes)
+                    .with_context(|| format!("Failed to extract '{}'", path))?;
+                if let Some(expected) = expected {
+                    verify(path, expected, Sha256Hash::of(&bytes), bytes.len() as u64, "Extracted file")?;
+                }
+                Ok(bytes)
+            }
+            Source::Patch { delta, index, base } => {
+                let expected = self
+                    .chain
+                    .expected_at(path, delta + 1)
+                    .ok_or_else(|| anyhow!("'{}' has no manifest entry at an intermediate version", path))?;
+                let dict = self.materialize(path, base, *delta)?;
+                let temp_path = self.temp_dir.join(self.counters.temp_files.fetch_add(1, Ordering::Relaxed).to_string());
+                let result = (|| -> Result<Vec<u8>> {
+                    let mut temp = OutputFile::create(&temp_path)?;
+                    self.apply_patch(*delta, *index, &dict, expected.size, &mut temp.writer)
+                        .with_context(|| format!("Failed to patch '{}'", path))?;
+                    drop(dict);
+                    let (hash, len) = temp.finish()?;
+                    verify(path, expected, hash, len, "Intermediate patched file")?;
+                    Ok(fs::read(&temp_path)?)
+                })();
+                let _ = fs::remove_file(&temp_path);
+                result
+            }
+        }
+    }
+}
+
+/// The largest window a patch may use: enough to reach back over its whole base and output, never below the default.
+pub fn patch_window_log_max(base_size: u64, output_size: u64) -> u32 {
+    const DEFAULT_LIMIT: u32 = 27;
+    let limit = if cfg!(target_pointer_width = "64") {
+        31
+    } else {
+        30
+    };
+    let needed = super::patch::fio_highbit64(base_size.max(output_size)) + 1;
+    needed.clamp(DEFAULT_LIMIT, limit)
+}

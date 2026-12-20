@@ -1,8 +1,11 @@
 #![allow(dead_code)]
 
 mod cloneable_seekable_reader;
+mod positioned_file;
 mod progress_updater;
 mod ripunzip;
+
+pub use positioned_file::PositionedFile;
 
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
@@ -25,10 +28,23 @@ const PAYLOAD_ZSTD_LEVEL: i64 = 3;
 /// Entries up to this size are compressed in memory; larger ones are compressed into a temporary file.
 const IN_MEMORY_ENTRY_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// Whether a package entry is Deflate rather than zstd: everything outside `lib/`, plus the updater and
-/// version manifest, which the C# client library reads with a zip reader that has no zstd.
+/// Whether a package entry is Deflate rather than zstd: everything outside `lib/` except a delta's patches, plus
+/// the updater, version manifest, file manifest and delta header, which the C# client library reads with a zip
+/// reader that has no zstd.
 pub fn is_deflate_entry(name: &str) -> bool {
-    !name.starts_with("lib/") || name == "lib/app/Squirrel.exe" || name == "lib/app/sq.version"
+    if is_patch_entry(name) {
+        return false;
+    }
+    !name.starts_with("lib/")
+        || name == "lib/app/Squirrel.exe"
+        || name == "lib/app/sq.version"
+        || name == "lib/app/sq.manifest"
+        || name == "lib/app/sq.delta"
+}
+
+/// Whether a package entry is a delta's zstd patch, which is Stored since it is already compressed.
+pub fn is_patch_entry(name: &str) -> bool {
+    name.starts_with("patch/")
 }
 
 /// Whether zstd shrank an entry enough to keep it compressed: under 98% of its size.
@@ -74,8 +90,8 @@ pub fn extract_to_directory<'b, P1: AsRef<Path>, P2: AsRef<Path>>(
 }
 
 /// Zips every file under `target_dir` into a package at `output_file`, compressing entries in parallel.
-/// Metadata entries (see [`is_deflate_entry`]) are Deflate; the rest are zstd, or Stored when empty or
-/// when zstd does not get them under 98% of their size. Entry order follows completion, not the directory.
+/// Metadata entries (see [`is_deflate_entry`]) are Deflate and patches Stored; the rest are zstd, or Stored when
+/// empty or when zstd does not get them under 98% of their size. Entry order follows completion, not the directory.
 pub fn compress_directory<P1: AsRef<Path>, P2: AsRef<Path>>(target_dir: P1, output_file: P2) -> Result<()> {
     let target_dir = target_dir.as_ref();
     let output_file = output_file.as_ref();
@@ -121,7 +137,7 @@ fn entry_options(method: CompressionMethod, level: Option<i64>, large_file: bool
 fn add_entry(writer: &Mutex<ZipWriter<BufWriter<File>>>, name: &str, full_path: &Path, spill_path: &Path) -> Result<()> {
     let size = fs::metadata(full_path)?.len();
     let deflate = is_deflate_entry(name);
-    if size == 0 && !deflate {
+    if (size == 0 && !deflate) || is_patch_entry(name) {
         return add_stored(writer, name, full_path, size);
     }
 

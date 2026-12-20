@@ -274,13 +274,12 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
     protected virtual Task<string> CreateDeltaPackage(Action<int> progress, string releasePkg, string prevReleasePkg, string outputPath, DeltaMode mode)
     {
         var deltaBuilder = new DeltaPackageBuilder(Log);
-        var (dp, stats) = deltaBuilder.CreateDeltaPackage(
+        var (dp, _) = deltaBuilder.CreateDeltaPackage(
             new ReleasePackage(prevReleasePkg),
             new ReleasePackage(releasePkg),
             outputPath,
             mode,
-            progress,
-            Options.ZstdLevel);
+            progress);
         return Task.FromResult(dp.PackageFile);
     }
 
@@ -304,7 +303,7 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
         ZstdZip.SortEntries(entries);
 
         var options = new ZstdZipWriterOptions { Level = Options.ZstdLevel };
-        await ZstdZip.WriteAsync(outputPath, entries, options, progress, Log.ToVelopackLogger());
+        await ZstdZip.WritePackageAsync(outputPath, entries, options, progress, Log.ToVelopackLogger());
         progress(100);
     }
 

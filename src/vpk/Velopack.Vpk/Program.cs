@@ -164,9 +164,8 @@ public class Program
         uploadCommand.AddCommand<LocalUploadCommand, LocalUploadCommandRunner, LocalUploadOptions>(provider);
         rootCommand.Add(uploadCommand);
 
-        var deltaCommand = new Command("delta", "Utilities for creating or applying delta packages.");
+        var deltaCommand = new Command("delta", "Utilities for creating delta packages.");
         deltaCommand.AddCommand<DeltaGenCommand, DeltaGenCommandRunner, DeltaGenOptions>(provider);
-        deltaCommand.AddCommand<DeltaPatchCommand, DeltaPatchCommandRunner, DeltaPatchOptions>(provider);
         rootCommand.Add(deltaCommand);
 
         rootCommand.AddCommand<LoginCommand, LoginCommandRunner, LoginOptions>(provider);

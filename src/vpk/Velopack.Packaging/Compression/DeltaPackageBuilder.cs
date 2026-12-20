@@ -1,14 +1,21 @@
-﻿using System.IO.MemoryMappedFiles;
-using System.Text;
+﻿#nullable enable
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging;
 using Velopack.Core;
-using Velopack.Packaging.Exceptions;
 using Velopack.Util;
+using CentralEntry = Velopack.Packaging.Compression.ZstdZipReader.CentralEntry;
 
 namespace Velopack.Packaging.Compression;
 
+/// <summary>
+/// Builds a delta package from two full packages by comparing their manifests. Only the files that changed are read: each one
+/// is either copied whole, still compressed, from the new package, or replaced by a zstd patch from the base version's file.
+/// </summary>
 public class DeltaPackageBuilder
 {
+    private const string AppPrefix = "lib/app/";
+    private const string PatchPrefix = "patch/";
+
     private readonly ILogger _logger;
 
     public DeltaPackageBuilder(ILogger logger)
@@ -18,197 +25,255 @@ public class DeltaPackageBuilder
 
     public class DeltaStats
     {
+        /// <summary>Files the base package does not have.</summary>
         public int New { get; set; }
+
+        /// <summary>Files identical in both packages.</summary>
         public int Same { get; set; }
+
+        /// <summary>Files in both packages whose contents differ (<see cref="ChangedPatched"/> plus <see cref="ChangedWhole"/>).</summary>
         public int Changed { get; set; }
+
+        /// <summary>Changed files carried as a patch from the base version's file.</summary>
+        public int ChangedPatched { get; set; }
+
+        /// <summary>Changed files carried whole, because no patch was smaller.</summary>
+        public int ChangedWhole { get; set; }
+
+        /// <summary>Files in both packages (<see cref="Same"/> plus <see cref="Changed"/>).</summary>
         public int Processed { get; set; }
+
+        /// <summary>Files the new package no longer has.</summary>
         public int Removed { get; set; }
     }
 
     public (ReleasePackage package, DeltaStats stats) CreateDeltaPackage(ReleasePackage basePackage, ReleasePackage newPackage, string outputFile,
-        DeltaMode mode, Action<int> progress, int zstdLevel = ZstdZip.DefaultLevel)
+        DeltaMode mode, Action<int> progress)
     {
         if (basePackage == null) throw new ArgumentNullException(nameof(basePackage));
         if (newPackage == null) throw new ArgumentNullException(nameof(newPackage));
+        if (mode == DeltaMode.None) throw new ArgumentException("DeltaMode.None does not build a delta.", nameof(mode));
         if (String.IsNullOrEmpty(outputFile) || File.Exists(outputFile))
             throw new ArgumentException("The output file is null or already exists", nameof(outputFile));
-
-        var zstd = new Zstd(HelperFile.GetZstdPath());
+        if (basePackage.PackageFile == null) throw new ArgumentException("The base package's release file is null", nameof(basePackage));
+        if (!File.Exists(basePackage.PackageFile)) throw new FileNotFoundException("The base package release does not exist", basePackage.PackageFile);
+        if (!File.Exists(newPackage.PackageFile)) throw new FileNotFoundException("The new package release does not exist", newPackage.PackageFile);
 
         if (basePackage.Version >= newPackage.Version) {
-            var message = String.Format(
-                "Cannot create a delta package based on version {0} as it is a later or equal to the base version {1}",
-                basePackage.Version,
-                newPackage.Version);
-            throw new InvalidOperationException(message);
+            throw new InvalidOperationException(
+                $"Cannot create a delta package based on version {basePackage.Version} as it is a later or equal to the base version {newPackage.Version}");
         }
 
-        if (basePackage.PackageFile == null) {
-            throw new ArgumentException("The base package's release file is null", "basePackage");
+        progress(0);
+        var baseFile = basePackage.PackageFile;
+        var newFile = newPackage.PackageFile;
+        var veloLogger = _logger.ToVelopackLogger();
+
+        var newCentral = ZstdZipReader.ReadCentralDirectory(newFile);
+        SqManifest newManifest;
+        using (var zip = new FileStream(newFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1)) {
+            newManifest = SqManifest.ReadFromPackage(zip, newCentral)
+                          ?? throw new UserInfoException(
+                              $"'{Path.GetFileName(newFile)}' has no {SqManifest.FileName}, so it was not packed by this version of vpk. "
+                              + "Pack it again to build a delta to it.");
         }
 
-        if (!File.Exists(basePackage.PackageFile)) {
-            throw new FileNotFoundException("The base package release does not exist", basePackage.PackageFile);
+        var newApp = MatchManifestToEntries(newManifest, newCentral, newFile);
+
+        var baseCentral = ZstdZipReader.ReadCentralDirectory(baseFile);
+        SqManifest? baseManifest;
+        using (var zip = new FileStream(baseFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1)) {
+            baseManifest = SqManifest.ReadFromPackage(zip, baseCentral);
         }
 
-        if (!File.Exists(newPackage.PackageFile)) {
-            throw new FileNotFoundException("The new package release does not exist", newPackage.PackageFile);
+        if (baseManifest == null) {
+            _logger.Info($"'{Path.GetFileName(baseFile)}' has no {SqManifest.FileName}; deriving one by hashing its files.");
+            baseManifest = SqManifest.DeriveFromPackage(baseFile);
         }
 
-        int fNew = 0, fSame = 0, fChanged = 0, fProcessed = 0, fRemoved = 0;
+        var baseApp = MatchManifestToEntries(baseManifest, baseCentral, baseFile);
+        progress(5);
 
-        using (TempUtil.GetTempDirectory(out var baseTempPath))
-        using (TempUtil.GetTempDirectory(out var tempPath)) {
-            var baseTempInfo = new DirectoryInfo(baseTempPath);
-            var tempInfo = new DirectoryInfo(tempPath);
-
-            // minThreads = 1, maxThreads = 8
-            int numParallel = Math.Min(Math.Max(Environment.ProcessorCount - 1, 1), 8);
-
-            _logger.Info($"Creating delta for {basePackage.Version} -> {newPackage.Version} with {numParallel} parallel threads.");
-            _logger.Debug($"Extracting {Path.GetFileName(basePackage.PackageFile)} and {Path.GetFileName(newPackage.PackageFile)} into {tempPath}");
-
-            var veloLogger = _logger.ToVelopackLogger();
-            ZstdZip.ExtractToDirectory(veloLogger, basePackage.PackageFile, baseTempInfo.FullName);
-            ZstdZip.ExtractToDirectory(veloLogger, newPackage.PackageFile, tempInfo.FullName);
-
-            // Collect a list of relative paths under 'lib' and map them
-            // to their full name. We'll use this later to determine in
-            // the new version of the package whether the file exists or
-            // not.
-            var baseLibFiles = baseTempInfo.GetAllFilesRecursively()
-                .Where(x => x.FullName.ToLowerInvariant().Contains("lib" + Path.DirectorySeparatorChar))
-                .ToDictionary(k => k.FullName.Replace(baseTempInfo.FullName, ""), v => v.FullName);
-            var newLibDir = tempInfo.GetDirectories().First(x => x.Name.ToLowerInvariant() == "lib");
-            var newLibFiles = newLibDir.GetAllFilesRecursively().ToArray();
-            var numNewFiles = newLibFiles.Length;
-
-            void createDeltaForSingleFile(FileInfo targetFile, DirectoryInfo workingDirectory)
-            {
-                // NB: There are three cases here that we'll handle:
-                //
-                // 1. Exists only in new => leave it alone, we'll use it directly.
-                // 2. Exists in both old and new => write a dummy file so we know
-                //    to keep it.
-                // 3. Exists in old but changed in new => create a delta file
-                //
-                // The fourth case of "Exists only in old => delete it in new"
-                // is handled when we apply the delta package
-                var relativePath = targetFile.FullName.Replace(workingDirectory.FullName, "");
-
-                // 1. new file, leave it alone
-                if (!baseLibFiles.ContainsKey(relativePath)) {
-                    _logger.Debug($"{relativePath} not found in base package, marking as new");
-                    Interlocked.Increment(ref fNew);
-                    return;
-                }
-
-                var oldFilePath = baseLibFiles[relativePath];
-                _logger.Debug($"Delta patching {oldFilePath} => {targetFile.FullName}");
-
-                if (AreFilesEqualFast(oldFilePath, targetFile.FullName)) {
-                    // 2. exists in both, keep it the same
-                    _logger.Debug($"{relativePath} hasn't changed, writing dummy file");
-                    File.Create(targetFile.FullName + ".diff").Dispose();
-                    File.Create(targetFile.FullName + ".shasum").Dispose();
-                    Interlocked.Increment(ref fSame);
-                } else {
-                    // 3. changed, write a delta in new
-                    zstd.CreatePatch(oldFilePath, targetFile.FullName, targetFile.FullName + ".zsdiff", mode);
-
-                    using var newfs = File.OpenRead(targetFile.FullName);
-#pragma warning disable CS0618 // Type or member is obsolete
-                    var rl = ReleaseEntry.GenerateFromFile(newfs, targetFile.Name + ".shasum");
-#pragma warning restore CS0618 // Type or member is obsolete
-                    File.WriteAllText(targetFile.FullName + ".shasum", rl.EntryAsString, Encoding.UTF8);
-                    Interlocked.Increment(ref fChanged);
-                }
-
-                targetFile.Delete();
-                baseLibFiles.Remove(relativePath);
-                var p = Interlocked.Increment(ref fProcessed);
-                progress(CoreUtil.CalculateProgress((int) ((double) p / numNewFiles * 100), 0, 70));
+        var stats = new DeltaStats();
+        var changed = new List<ChangedFile>();
+        foreach (var e in newManifest.Entries) {
+            if (!baseManifest.TryGet(e.Path, out var b)) {
+                stats.New++;
+                changed.Add(new ChangedFile(e, null, newApp[e.Path]));
+            } else if (b.Sha256 == e.Sha256 && b.Size == e.Size) {
+                stats.Same++;
+            } else {
+                stats.Changed++;
+                changed.Add(new ChangedFile(e, baseApp[b.Path], newApp[e.Path]));
             }
-
-            try {
-                Parallel.ForEach(
-                    newLibFiles,
-                    new ParallelOptions() { MaxDegreeOfParallelism = numParallel },
-                    (f) => {
-                        try {
-                            createDeltaForSingleFile(f, tempInfo);
-                        } catch (Exception ex) {
-                            _logger.Error($"Failed to create zstd diff for file '{f.FullName}'. " + Environment.NewLine + ex.Message);
-                            throw;
-                        }
-                    });
-            } catch {
-                throw new UserInfoException(
-                    "Delta creation failed for one or more files. See log for details. To skip delta generation, use the '--delta none' argument.");
-            }
-
-            ZstdZip.CreateFromDirectory(
-                outputFile,
-                tempInfo.FullName,
-                new ZstdZipWriterOptions { Level = zstdLevel },
-                CoreUtil.CreateProgressDelegate(progress, 70, 100),
-                veloLogger);
-            progress(100);
-            fRemoved = baseLibFiles.Count;
-
-            _logger.Info(
-                $"Delta processed {fProcessed:D4} files. "
-                + $"{fChanged:D4} patched, {fSame:D4} unchanged, {fNew:D4} new, {fRemoved:D4} removed");
-
-            _logger.Debug($"Successfully created delta package for {basePackage.Version} -> {newPackage.Version}.");
         }
 
-        return (new ReleasePackage(outputFile), new DeltaStats {
-            New = fNew, Same = fSame, Changed = fChanged, Processed = fProcessed, Removed = fRemoved,
-        });
+        stats.Processed = stats.Same + stats.Changed;
+        stats.Removed = baseManifest.Entries.Count(b => !newManifest.TryGet(b.Path, out _));
+
+        _logger.Info(
+            $"Creating delta for {basePackage.Version} -> {newPackage.Version}: {newManifest.Entries.Count} files, "
+            + $"{stats.Changed} changed, {stats.New} new, {stats.Same} unchanged, {stats.Removed} removed.");
+
+        using var tempDirLifetime = TempUtil.GetTempDirectory(out var tempDir);
+        CreatePatches(changed, baseFile, newFile, tempDir, mode, x => progress(CoreUtil.CalculateProgress(x, 5, 90)));
+
+        var entries = new List<ZstdZipEntry>();
+        foreach (var ce in newCentral) {
+            if (!ce.Name.StartsWith(AppPrefix, StringComparison.Ordinal)) entries.Add(ZstdZipEntry.Raw(newFile, ce));
+        }
+
+        entries.Add(ZstdZipEntry.FromText(ZstdZip.DeltaEntryName, $"sqdelta 1\nbase\t{baseManifest.Sha256}\n"));
+
+        long patchBytes = 0, wholeBytes = 0;
+        foreach (var c in changed) {
+            if (c.PatchFile != null) {
+                entries.Add(ZstdZipEntry.StoredFile(PatchPrefix + c.Manifest.Path, c.PatchFile));
+                patchBytes += c.PatchLength;
+                stats.ChangedPatched++;
+                _logger.Debug($"{c.Manifest.Path}: patch of {c.PatchLength} bytes (whole entry is {c.New.CompressedSize}).");
+            } else {
+                entries.Add(ZstdZipEntry.Raw(newFile, c.New));
+                wholeBytes += c.New.CompressedSize;
+                if (c.Base != null) stats.ChangedWhole++;
+                _logger.Debug($"{c.Manifest.Path}: whole, {c.New.CompressedSize} bytes{(c.Base == null ? " (new)" : "")}.");
+            }
+        }
+
+        ZstdZip.SortEntries(entries);
+        entries.Add(ZstdZipEntry.Raw(newFile, newCentral.Last(e => e.Name == SqManifest.EntryName)));
+
+        ZstdZip.Write(outputFile, entries, new ZstdZipWriterOptions(), CoreUtil.CreateProgressDelegate(progress, 90, 100), veloLogger);
+        progress(100);
+
+        _logger.Info(
+            $"Delta {basePackage.Version} -> {newPackage.Version}: {stats.ChangedPatched} patched ({patchBytes:N0} bytes), "
+            + $"{stats.ChangedWhole} changed and {stats.New} new carried whole ({wholeBytes:N0} bytes), "
+            + $"{stats.Same} unchanged, {stats.Removed} removed.");
+
+        return (new ReleasePackage(outputFile), stats);
     }
 
-    public unsafe static bool AreFilesEqualFast(string filePath1, string filePath2)
+    private void CreatePatches(List<ChangedFile> changed, string baseFile, string newFile, string tempDir, DeltaMode mode, Action<int> progress)
     {
-        var fileInfo1 = new FileInfo(filePath1);
-        var fileInfo2 = new FileInfo(filePath2);
-        if (fileInfo1.Length != fileInfo2.Length) {
-            return false;
+        var candidates = changed.Where(c => c.Base is { } b && IsPatchable(c.Manifest.Path, b, c.New)).ToArray();
+        if (candidates.Length == 0) {
+            progress(100);
+            return;
         }
 
-        long length = fileInfo1.Length;
-        if (length == 0) {
-            return true;
+        var zstd = new Zstd(HelperFile.GetZstdPath());
+        int numParallel = Math.Clamp(Environment.ProcessorCount - 1, 1, 8);
+        long totalBytes = Math.Max(1, candidates.Sum(c => c.Manifest.Size));
+        long doneBytes = 0;
+        _logger.Debug($"Creating {candidates.Length} zstd patches with {numParallel} parallel threads.");
+
+        try {
+            Parallel.For(
+                0,
+                candidates.Length,
+                new ParallelOptions { MaxDegreeOfParallelism = numParallel },
+                () => (Base: new FileStream(baseFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16),
+                    New: new FileStream(newFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16)),
+                (i, _, zips) => {
+                    var c = candidates[i];
+                    try {
+                        CreatePatch(c, zips.Base, zips.New, Path.Combine(tempDir, i.ToString()), zstd, mode);
+                    } catch (Exception ex) {
+                        _logger.Error($"Failed to create zstd patch for '{c.Manifest.Path}'. " + Environment.NewLine + ex.Message);
+                        throw;
+                    }
+
+                    var done = Interlocked.Add(ref doneBytes, c.Manifest.Size);
+                    progress((int) (done * 100 / totalBytes));
+                    return zips;
+                },
+                zips => {
+                    zips.Base.Dispose();
+                    zips.New.Dispose();
+                });
+        } catch (AggregateException ae) {
+            var first = ae.Flatten().InnerExceptions[0];
+            if (first is UserInfoException) ExceptionDispatchInfo.Capture(first).Throw();
+            throw new UserInfoException(
+                "Delta creation failed for one or more files. See log for details. To skip delta generation, use the '--delta none' argument.");
         }
 
-        using var mmf1 = MemoryMappedFile.CreateFromFile(filePath1, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        using var mmf2 = MemoryMappedFile.CreateFromFile(filePath2, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+        progress(100);
+    }
 
-        const long chunkSize = 10 * 1024 * 1024; // 10 MB
+    private static void CreatePatch(ChangedFile c, FileStream baseZip, FileStream newZip, string tempPrefix, Zstd zstd, DeltaMode mode)
+    {
+        var oldPath = tempPrefix + ".old";
+        var newPath = tempPrefix + ".new";
+        var patchPath = tempPrefix + ".patch";
+        try {
+            using (var fs = new FileStream(oldPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 0)) {
+                ZstdZipReader.DecodeEntry(baseZip, c.Base!.Value, fs);
+            }
 
-        for (long offset = 0; offset < length; offset += chunkSize) {
-            long size = Math.Min(chunkSize, length - offset);
+            using (var fs = new FileStream(newPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 0)) {
+                ZstdZipReader.DecodeEntry(newZip, c.New, fs);
+            }
 
-            using var accessor1 = mmf1.CreateViewAccessor(offset, size, MemoryMappedFileAccess.Read);
-            using var accessor2 = mmf2.CreateViewAccessor(offset, size, MemoryMappedFileAccess.Read);
+            zstd.CreatePatch(oldPath, newPath, patchPath, mode);
+        } finally {
+            File.Delete(oldPath);
+            File.Delete(newPath);
+        }
 
-            byte* ptr1 = null;
-            byte* ptr2 = null;
-            accessor1.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr1);
-            accessor2.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr2);
+        var length = new FileInfo(patchPath).Length;
+        if (length < c.New.CompressedSize) {
+            c.PatchFile = patchPath;
+            c.PatchLength = length;
+        } else {
+            File.Delete(patchPath);
+        }
+    }
 
-            try {
-                var span1 = new ReadOnlySpan<byte>(ptr1, (int) accessor1.SafeMemoryMappedViewHandle.ByteLength);
-                var span2 = new ReadOnlySpan<byte>(ptr2, (int) accessor2.SafeMemoryMappedViewHandle.ByteLength);
-                if (!span1.SequenceEqual(span2)) {
-                    return false;
-                }
-            } finally {
-                if (ptr1 != null) accessor1.SafeMemoryMappedViewHandle.ReleasePointer();
-                if (ptr2 != null) accessor2.SafeMemoryMappedViewHandle.ReleasePointer();
+    private static bool IsPatchable(string path, CentralEntry baseEntry, CentralEntry newEntry) =>
+        path != "Squirrel.exe"
+        && !path.EndsWith("_ExecutionStub.exe", StringComparison.Ordinal)
+        && path != CoreUtil.SpecVersionFileName
+        && baseEntry.UncompressedSize > 0
+        && newEntry.UncompressedSize > 0
+        && Zstd.CanPatchFrom(baseEntry.UncompressedSize);
+
+    /// <summary>Maps each manifest path to its zip entry, checking the manifest and the package's lib/app/ files agree.</summary>
+    private static Dictionary<string, CentralEntry> MatchManifestToEntries(SqManifest manifest, List<CentralEntry> central, string packageFile)
+    {
+        var files = new Dictionary<string, CentralEntry>(StringComparer.Ordinal);
+        foreach (var e in central) {
+            if (!e.Name.StartsWith(AppPrefix, StringComparison.Ordinal) || e.Name.EndsWith('/') || e.Name == SqManifest.EntryName) continue;
+            if (!files.TryAdd(e.Name.Substring(AppPrefix.Length), e)) {
+                throw new InvalidDataException($"'{packageFile}' holds '{e.Name}' twice.");
             }
         }
 
-        return true;
+        foreach (var m in manifest.Entries) {
+            if (!files.TryGetValue(m.Path, out var e)) {
+                throw new InvalidDataException($"The manifest of '{packageFile}' lists '{m.Path}', which the package does not hold.");
+            }
+
+            if (e.UncompressedSize != m.Size) {
+                throw new InvalidDataException($"The manifest of '{packageFile}' gives '{m.Path}' {m.Size} bytes, the package holds {e.UncompressedSize}.");
+            }
+        }
+
+        if (files.Count != manifest.Entries.Count) {
+            var extra = files.Keys.First(k => !manifest.TryGet(k, out _));
+            throw new InvalidDataException($"'{packageFile}' holds '{AppPrefix}{extra}', which its manifest does not list.");
+        }
+
+        return files;
+    }
+
+    private sealed class ChangedFile(SqManifestEntry manifest, CentralEntry? baseEntry, CentralEntry newEntry)
+    {
+        public SqManifestEntry Manifest { get; } = manifest;
+        public CentralEntry? Base { get; } = baseEntry;
+        public CentralEntry New { get; } = newEntry;
+        public string? PatchFile { get; set; }
+        public long PatchLength { get; set; }
     }
 }

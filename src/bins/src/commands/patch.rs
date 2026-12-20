@@ -40,7 +40,7 @@ pub fn zstd_patch_single<P1: AsRef<Path>, P2: AsRef<Path>, P3: AsRef<Path>>(old_
     Ok(())
 }
 
-fn fio_highbit64(v: u64) -> u32 {
+pub(crate) fn fio_highbit64(v: u64) -> u32 {
     let mut count: u32 = 0;
     let mut v = v;
     v >>= 1;

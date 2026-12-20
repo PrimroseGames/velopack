@@ -5262,6 +5262,7 @@ dependencies = [
  "semver",
  "serial_test",
  "sha1_smol",
+ "sha2",
  "simplelog",
  "strsim 0.11.1",
  "strum",
