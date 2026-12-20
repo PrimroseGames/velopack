@@ -42,6 +42,11 @@
       <_RustAsset Include="update.exe;setup.exe;stub.exe;update_x64.exe;setup_x64.exe;stub_x64.exe;update_arm64.exe;setup_arm64.exe;stub_arm64.exe;UpdateMac;UpdateNix_x64;UpdateNix_arm64;UpdateNix_arm;velopack_wix_x86.dll;velopack_wix_x64.dll;velopack_wix_arm64.dll" />
       <None Include="@(_RustAsset->'$(MSBuildThisFileDirectory)..\target\release\%(Identity)')" Condition="Exists('$(MSBuildThisFileDirectory)..\target\release\%(_RustAsset.Identity)')" Pack="true" PackagePath="vendor" />
     </ItemGroup>
+    <!-- A cargo build on an x64 machine names its x64 helpers without the suffix. -->
+    <ItemGroup Condition=" '$(PackRustAssets)' == 'true' And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64' ">
+      <_HostRustAsset Include="update;setup;stub" />
+      <None Include="@(_HostRustAsset->'$(MSBuildThisFileDirectory)..\target\release\%(Identity).exe')" Condition="Exists('$(MSBuildThisFileDirectory)..\target\release\%(_HostRustAsset.Identity).exe') And !Exists('$(MSBuildThisFileDirectory)..\target\release\%(_HostRustAsset.Identity)_x64.exe')" Pack="true" PackagePath="vendor\%(_HostRustAsset.Identity)_x64.exe" />
+    </ItemGroup>
   </Target>
 
   <!--<Target Name="CleanPackageOutput" BeforeTargets="Build" Condition=" '$(VelopackPackageId)' != '' ">
