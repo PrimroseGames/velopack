@@ -37,23 +37,10 @@
       <None Include="$(MSBuildThisFileDirectory)..\artwork\DefaultApp.icns" Pack="true" PackagePath="vendor" />
       <None Include="$(MSBuildThisFileDirectory)..\artwork\DefaultApp.png" Pack="true" PackagePath="vendor" />
     </ItemGroup>
+    <!-- A local pack carries only the helpers that were built. -->
     <ItemGroup Condition=" '$(PackRustAssets)' == 'true' ">
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\update.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\setup.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\stub.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\update_x64.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\setup_x64.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\stub_x64.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\update_arm64.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\setup_arm64.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\stub_arm64.exe" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\UpdateMac" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\UpdateNix_x64" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\UpdateNix_arm64" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\UpdateNix_arm" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\velopack_wix_x86.dll" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\velopack_wix_x64.dll" Pack="true" PackagePath="vendor" />
-      <None Include="$(MSBuildThisFileDirectory)..\target\release\velopack_wix_arm64.dll" Pack="true" PackagePath="vendor" />
+      <_RustAsset Include="update.exe;setup.exe;stub.exe;update_x64.exe;setup_x64.exe;stub_x64.exe;update_arm64.exe;setup_arm64.exe;stub_arm64.exe;UpdateMac;UpdateNix_x64;UpdateNix_arm64;UpdateNix_arm;velopack_wix_x86.dll;velopack_wix_x64.dll;velopack_wix_arm64.dll" />
+      <None Include="@(_RustAsset->'$(MSBuildThisFileDirectory)..\target\release\%(Identity)')" Condition="Exists('$(MSBuildThisFileDirectory)..\target\release\%(_RustAsset.Identity)')" Pack="true" PackagePath="vendor" />
     </ItemGroup>
   </Target>
 
