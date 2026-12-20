@@ -9,7 +9,7 @@ namespace Velopack.Sources
 {
     /// <summary>
     /// Retrieves updates from a static file host or other web server. 
-    /// Will perform a request for '{baseUri}/RELEASES' to locate the available packages,
+    /// Will perform a request for '{baseUri}/releases.{channel}.json' to locate the available packages,
     /// and provides query parameters to specify the name of the requested package.
     /// </summary>
     public class SimpleWebSource : IUpdateSource

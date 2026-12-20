@@ -101,11 +101,11 @@ samples/                         # Example apps (C#, C++, Node.js, Python, Rust)
 
 1. **`VelopackApp.Run()`** executes at app startup. It handles fast-exit lifecycle hooks invoked by the update binary (`--veloapp-install`, `--veloapp-updated`, `--veloapp-obsolete`, `--veloapp-uninstall` — each with a version arg). These hooks have strict time limits (15-30s) and the process is killed if exceeded. It also auto-applies pending updates if a newer local package exists, fires `OnFirstRun`/`OnRestarted` callbacks based on environment variables (`VELOPACK_FIRSTRUN`, `VELOPACK_RESTART`), and cleans up old packages.
 
-2. **`UpdateManager.CheckForUpdatesAsync()`** queries an `IUpdateSource` for the remote release feed, compares against the installed version, and builds a delta strategy. It selects deltas if: they exist, there are ≤10 in the chain, and their total size < the full package size. Returns `UpdateInfo` with `TargetFullRelease` and `DeltasToTarget[]`.
+2. **`UpdateManager.CheckForUpdatesAsync()`** queries an `IUpdateSource` for the remote release feed, compares against the installed version, and builds a delta strategy. It selects deltas (Windows only) if: they exist, there are ≤10 in the chain, and their total size < the full package size. No local copy of the installed version's package is needed or kept. Returns `UpdateInfo` with `TargetFullRelease` and `DeltasToTarget[]`.
 
-3. **`UpdateManager.DownloadUpdatesAsync()`** acquires a lock (`PackagesDir/.velopack_lock`), downloads deltas (or falls back to full package), verifies checksums (SHA256 preferred, SHA1 fallback), then invokes the update binary's `patch` command to reconstruct the full package from deltas. On Windows, it also extracts the new `Update.exe` from the downloaded package. Local paths for feed assets always go through `PathUtil.GetSafeFilename` (C#, via `IVelopackLocator.GetLocalPackagePath`) / `misc::get_safe_filename` (Rust, via `local_package_path`): only the last path segment of `FileName` is kept, so a feed may reference packages in sub-folders or at absolute URLs (#596) and can never write outside `PackagesDir`. The raw `FileName` is still what gets resolved against the source's base URL/directory for the download.
+3. **`UpdateManager.DownloadUpdatesAsync()`** acquires a lock (`PackagesDir/.velopack_lock`), downloads deltas (or falls back to full package) and verifies checksums (SHA256 preferred, SHA1 fallback). With deltas, and only when the installed folder has `pkg.manifest`, it runs `Update.exe stage --old-dir <current> --delta ... --output-dir <packages>/<Name>-full.staged`, which builds the new app folder from the installed files plus the deltas, verifies every file, and renames it into place from `.staged.partial` (so an existing `.staged` folder is complete): `app/` is the new `current`, `root/` holds a changed `Update.exe` and stubs. Any staging failure falls back to the full package. On Windows the new `Update.exe` is then copied to the install root, from `root/` or from the downloaded package. The packages dir ends up holding only the pending update. Local paths for feed assets always go through `PathUtil.GetSafeFilename` (C#, via `IVelopackLocator.GetLocalPackagePath`) / `misc::get_safe_filename` (Rust, via `local_package_path`): only the last path segment of `FileName` is kept, so a feed may reference packages in sub-folders or at absolute URLs (#596) and can never write outside `PackagesDir`. The raw `FileName` is still what gets resolved against the source's base URL/directory for the download.
 
-4. **`UpdateManager.ApplyUpdatesAndRestart()`** invokes the update binary's `apply` command with `--waitPid`, `--rootDir`, `--packageDir`, and optional `--package` and restart args, then exits the app. The update binary waits for the app to exit, extracts the package, calls the app's fast-exit hooks, and relaunches.
+4. **`UpdateManager.ApplyUpdatesAndRestart()`** invokes the update binary's `apply` command with `--waitPid`, `--rootDir`, `--packageDir`, and optional `--package` and restart args, then exits the app. `--package` is a `.nupkg` or a `.staged` folder; without it the updater picks the newest pending update, a staged folder winning a tie. The update binary waits for the app to exit, extracts the package (a staged folder needs no extraction: `app/` is renamed into place as `current`, with the old folder restored on failure), calls the app's fast-exit hooks, removes the applied update, and relaunches.
 
 ### Packaging Flow
 
@@ -117,18 +117,18 @@ The `vpk pack` command (`PackageBuilder<T>` in `Velopack.Packaging`) runs platfo
    - **Azure Trusted Signing** (`--azureTrustedSignFile`, all OSes) does not use signtool: `Velopack.Packaging.Windows/Signing/` is a managed Authenticode signer (PE digest/embed + `SignedCms`, RFC3161 timestamp from `timestamp.acs.microsoft.com`) whose RSA key calls `Azure.CodeSigning.Sdk`. MSI files (Windows only) are signed via the `AzureSign.Core` package. Already-signed files are skipped: on Windows only if the signature is trusted (`CodeSign.ShouldSign`), on Linux/macOS if the PE has any certificate table. One `AzureTrustedSigner` is reused for the whole pack so the credential and certificate chain are fetched once; if the profile certificate rotates mid-pack (service reports another cert, or the signature does not verify with the cached one) the chain is refetched once and the file retried, for PE and MSI alike. Unlisted `ExcludeCredentials` are force-enabled only on Windows (Dlib parity); elsewhere SDK defaults apply, keeping SharedTokenCache/InteractiveBrowser off. After signing an MSI only signature integrity + signer certificate are checked, not trust (Private Trust profiles chain to roots Windows does not trust).
 
 3. **Package creation** (parallel): Builds multiple outputs simultaneously:
-   - **Release package** (`.nupkg`): ZIP with `lib/app/` containing all app files + update binary + `sq.version` manifest, plus a `.nuspec` with metadata. This is the canonical package format.
+   - **Release package** (`.nupkg`): ZIP with `lib/app/` containing all app files + update binary (`lib/app/Update.exe`, installed at the root, never in `current`) + `pkg.version` manifest, plus a `.nuspec` with metadata. This is the canonical package format.
      Written by `ZstdZip` (`Velopack.Packaging/Compression`) straight from the pack dir, no staging copy: entries outside `lib/`
-     plus `lib/app/Squirrel.exe` and `lib/app/sq.version` are Deflate (lib-csharp reads them with System.IO.Compression);
+     plus `lib/app/Update.exe` and `lib/app/pkg.version` are Deflate (lib-csharp reads them with System.IO.Compression);
      every other entry is zstd (method 93, `--zstdLevel`, default 9), or Stored if empty or zstd saves under 2%. Entries are
      compressed in parallel within a memory budget and written in ordinal name order, so output is byte-identical for the same
-     input. The last entry is `lib/app/sq.manifest` (Deflate): `sqmanifest 1`, then `<sha256>\t<size>\t<path>` per `lib/app/` file,
-     sorted by path bytes, hashed in the same read as compression (`SqManifest`, Rust `velopack::file_manifest`). The portable zip stays on `EasyZip`.
+     input. The last entry is `lib/app/pkg.manifest` (Deflate): `pkgmanifest 1`, then `<sha256>\t<size>\t<path>` per `lib/app/` file,
+     sorted by path bytes, hashed in the same read as compression (`FileManifest`, Rust `velopack::file_manifest`). The portable zip stays on `EasyZip`.
    - **Portable package**: On Windows: ZIP with `Update.exe`, `current/` dir, execution stub, and `.portable` marker. On Linux: AppImage (squashfs appended to runtime binary). On macOS: ditto ZIP of `.app` bundle.
    - **Setup installer**: On Windows: `setup.exe` template with the `.nupkg` appended as a bundle (offset+length header + signature). Optional MSI via WiX 5 compilation from Handlebars templates. On macOS: `.pkg` via `pkgbuild`.
-   - **Delta package** (`.delta.nupkg`): Created if a previous release exists. `DeltaPackageBuilder` diffs the two packages' manifests (a base without one gets it derived by hashing its entries) and extracts only changed files. The delta holds the new package's non-`lib/` entries, `lib/app/sq.delta` (`sqdelta 1`, `base\t<sha256 of the base manifest>`), the new `sq.manifest`, and per changed or new file either `lib/app/<path>` (the compressed entry copied raw from the full package) or `patch/<path>` (a `zstd --patch-from` patch, Stored), whichever is smaller. `Squirrel.exe`, execution stubs and `sq.version` are never patched: an installed folder doesn't hold the first two. Nothing is written for unchanged or removed files. `update.exe stage --old-dir --delta... --output-dir` (`commands/stage.rs`) builds the new app folder from an installed folder plus a chain of deltas and verifies every file against the manifest; the update managers still call the older `patch` command, which does not read this format. vpk shells out to `zstd` once per patch candidate (`Zstd.cs`); on Windows `zstd.exe` mangles non-ASCII argument characters (facebook/zstd#3882), so when any path is non-ASCII the files are moved into a temp dir under ASCII names and zstd runs there with relative paths.
+   - **Delta package** (`.delta.nupkg`): Created if a previous release exists. `DeltaPackageBuilder` diffs the two packages' manifests (a base without one gets it derived by hashing its entries) and extracts only changed files. The delta holds the new package's non-`lib/` entries, `lib/app/pkg.delta` (`pkgdelta 1`, `base\t<sha256 of the base manifest>`), the new `pkg.manifest`, and per changed or new file either `lib/app/<path>` (the compressed entry copied raw from the full package) or `patch/<path>` (a `zstd --patch-from` patch, Stored), whichever is smaller. `Update.exe`, execution stubs and `pkg.version` are never patched: an installed folder doesn't hold the first two. Nothing is written for unchanged or removed files. `update.exe stage` (`commands/stage.rs`) applies a chain of deltas to an installed folder; see the update flow above. vpk shells out to `zstd` once per patch candidate (`Zstd.cs`); on Windows `zstd.exe` mangles non-ASCII argument characters (facebook/zstd#3882), so when any path is non-ASCII the files are moved into a temp dir under ASCII names and zstd runs there with relative paths.
 
-4. **Post-processing**: Writes `releases.<channel>.json` (asset feed for update clients) and legacy `RELEASES` file.
+4. **Post-processing**: Writes `releases.<channel>.json` (asset feed for update clients).
 
 **`--signTemplate`** (`CodeSign.Sign`): the template is a shell command, run by `cmd.exe /C` on Windows and by
 `bash -c` on Linux/macOS (passed via `ArgumentList`, unescaped, so quotes/`$VAR`/backticks behave as in bash).
@@ -185,11 +185,11 @@ supported; C# maps only `Architecture.Arm` (not `Armv6`) to `RuntimeCpu.arm`.
 
 ## Locators
 
-Locators (`IVelopackLocator` in C#, `VelopackLocator` in Rust) resolve platform-specific paths and app metadata. Both implementations follow the same logic and must stay in sync. All locators read app identity (ID, version, channel) from a `sq.version` manifest file.
+Locators (`IVelopackLocator` in C#, `VelopackLocator` in Rust) resolve platform-specific paths and app metadata. Both implementations follow the same logic and must stay in sync. All locators read app identity (ID, version, channel) from a `pkg.version` manifest file.
 
 **Windows** (`WindowsVelopackLocator` / `locator.rs`):
 - Discovers install by finding `Update.exe` in the parent directory of the running executable
-- Layout: `{RootAppDir}/Update.exe`, `{RootAppDir}/current/sq.version`, `{RootAppDir}/current/<app files>`
+- Layout: `{RootAppDir}/Update.exe`, `{RootAppDir}/current/pkg.version`, `{RootAppDir}/current/<app files>`
 - Packages: `{RootAppDir}/packages/` if writable, otherwise falls back to `{LocalAppData}/{AppId}/packages/` (copies Update.exe there too). This fallback handles MSI installs to read-only locations like Program Files.
 - Portable mode: detected by presence of `.portable` file in RootAppDir
 - Legacy fallback: if no manifest, tries parsing version from `app-{version}` directory name
@@ -197,13 +197,13 @@ Locators (`IVelopackLocator` in C#, `VelopackLocator` in Rust) resolve platform-
 **Linux** (`LinuxVelopackLocator` / `locator.rs`):
 - Apps are distributed as AppImage files. When an AppImage runs, it mounts a filesystem containing the app. The locator detects this by finding `/usr/bin/` in the current exe path and extracting the mount root before it.
 - Requires `$APPIMAGE` environment variable (set automatically by AppImage runtime) pointing to the .AppImage file on disk
-- Layout inside the mounted AppImage: `{root}/usr/bin/UpdateNix`, `{root}/usr/bin/sq.version`, `{root}/usr/bin/<app files>`
+- Layout inside the mounted AppImage: `{root}/usr/bin/UpdateNix`, `{root}/usr/bin/pkg.version`, `{root}/usr/bin/<app files>`
 - Packages: `/var/tmp/velopack/{AppId}/packages/` (persists across reboots)
 - Never portable
 
 **macOS** (`OsxVelopackLocator` / `locator.rs`):
 - Discovers install by finding `.app/` in the current exe path, extracting the bundle root
-- Layout: `{App}.app/Contents/MacOS/UpdateMac`, `{App}.app/Contents/MacOS/sq.version`
+- Layout: `{App}.app/Contents/MacOS/UpdateMac`, `{App}.app/Contents/MacOS/pkg.version`
 - Packages: `~/Library/Caches/velopack/{AppId}/packages/`
 - Never portable
 

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using Velopack.Logging;
+using Velopack.NuGet;
 using Velopack.Util;
 
 namespace Velopack.Locators
@@ -144,6 +145,18 @@ namespace Velopack.Locators
 
                 var list = new List<VelopackAsset>();
                 if (PackagesDir is { } packagesDir) {
+                    // staged first, so a stable sort by version prefers them on a tie
+                    foreach (var dir in Directory.EnumerateDirectories(packagesDir, "*" + CoreUtil.StagedUpdateExtension)) {
+                        try {
+                            var asset = ReadStagedUpdate(dir);
+                            if (asset?.Version != null) {
+                                list.Add(asset);
+                            }
+                        } catch (Exception ex) {
+                            Log.Warn(ex, $"Error while reading staged update '{dir}'.");
+                        }
+                    }
+
                     foreach (var pkg in Directory.EnumerateFiles(packagesDir, "*.nupkg")) {
                         try {
                             var asset = VelopackAsset.FromNupkgNoChecksum(pkg);
@@ -169,6 +182,20 @@ namespace Velopack.Locators
             return GetLocalPackages()
                 .OrderByDescending(x => x.Version)
                 .FirstOrDefault(a => a.Type == VelopackAssetType.Full);
+        }
+
+        private static VelopackAsset? ReadStagedUpdate(string stagedDir)
+        {
+            var versionFile = Path.Combine(stagedDir, CoreUtil.StagedAppDirName, CoreUtil.SpecVersionFileName);
+            var manifest = PackageManifest.ParseFromFile(versionFile);
+            return new VelopackAsset {
+                PackageId = manifest.Id,
+                Version = manifest.Version,
+                Type = VelopackAssetType.Full,
+                FileName = VelopackLocatorExtensions.GetPackageFileNameForStagedDir(Path.GetFileName(stagedDir)),
+                NotesMarkdown = manifest.ReleaseNotes,
+                NotesHTML = manifest.ReleaseNotesHtml,
+            };
         }
 
         /// <summary>

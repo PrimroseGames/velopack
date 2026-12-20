@@ -37,8 +37,8 @@ public class ZstdZipTests
 
         File.WriteAllBytes(Path.Combine(app, "empty.bin"), []);
         File.WriteAllText(Path.Combine(app, "tiny.txt"), "hi");
-        File.WriteAllText(Path.Combine(app, "sq.version"), Nuspec);
-        File.WriteAllBytes(Path.Combine(app, "Squirrel.exe"), CompressibleBytes(300_000, 7));
+        File.WriteAllText(Path.Combine(app, "pkg.version"), Nuspec);
+        File.WriteAllBytes(Path.Combine(app, "Update.exe"), CompressibleBytes(300_000, 7));
         File.WriteAllBytes(Path.Combine(app, "random.bin"), RandomBytes(3 * 1024 * 1024, 1));
         File.WriteAllBytes(Path.Combine(app, "nested", "compressible.bin"), CompressibleBytes(6 * 1024 * 1024, 2));
         File.WriteAllBytes(Path.Combine(app, "nested", "deeper", "large_compressible.bin"), CompressibleBytes(5 * 1024 * 1024, 3));
@@ -110,8 +110,8 @@ public class ZstdZipTests
         Assert.Equal(ZstdZip.MethodDeflate, entries["ZstdZipApp.nuspec"].Method);
         Assert.Equal(ZstdZip.MethodDeflate, entries["[Content_Types].xml"].Method);
         Assert.Equal(ZstdZip.MethodDeflate, entries["_rels/.rels"].Method);
-        Assert.Equal(ZstdZip.MethodDeflate, entries["lib/app/Squirrel.exe"].Method);
-        Assert.Equal(ZstdZip.MethodDeflate, entries["lib/app/sq.version"].Method);
+        Assert.Equal(ZstdZip.MethodDeflate, entries["lib/app/Update.exe"].Method);
+        Assert.Equal(ZstdZip.MethodDeflate, entries["lib/app/pkg.version"].Method);
         Assert.Equal(ZstdZip.MethodStored, entries["lib/app/empty.bin"].Method);
         Assert.Equal(ZstdZip.MethodStored, entries["lib/app/random.bin"].Method);
         Assert.Equal(ZstdZip.MethodStored, entries["lib/app/nested/deeper/large_random.bin"].Method);
@@ -170,15 +170,17 @@ public class ZstdZipTests
     public void DeflateEntriesOpenWithSystemIoCompression()
     {
         using var _ = TempUtil.GetTempDirectory(out var temp);
-        var squirrel = CompressibleBytes(200_000, 9);
+        var updater = CompressibleBytes(200_000, 9);
         var payload = CompressibleBytes(2_000_000, 10);
         var zip = Path.Combine(temp, "mixed.nupkg");
         var entries = new List<ZstdZipEntry> {
             ZstdZipEntry.FromText("ZstdZipApp.nuspec", Nuspec),
             ZstdZipEntry.FromText("[Content_Types].xml", "<Types />"),
             ZstdZipEntry.FromText("_rels/.rels", "<Relationships />"),
-            ZstdZipEntry.FromBytes("lib/app/Squirrel.exe", squirrel),
-            ZstdZipEntry.FromText("lib/app/sq.version", Nuspec),
+            // sorts ahead of the updater and shares its suffix; it must not be taken for the updater
+            ZstdZipEntry.FromBytes("lib/app/AutoUpdate.exe", CompressibleBytes(50_000, 11)),
+            ZstdZipEntry.FromBytes("lib/app/Update.exe", updater),
+            ZstdZipEntry.FromText("lib/app/pkg.version", Nuspec),
             ZstdZipEntry.FromBytes("lib/app/payload.bin", payload),
             ZstdZipEntry.FromBytes("setup.ico", []),
         };
@@ -191,11 +193,11 @@ public class ZstdZipTests
         using (var archive = ZipFile.OpenRead(zip)) {
             Assert.Equal(entries.Count, archive.Entries.Count);
             Assert.Equal(Nuspec, ReadText(archive.GetEntry("ZstdZipApp.nuspec")!));
-            Assert.Equal(Nuspec, ReadText(archive.GetEntry("lib/app/sq.version")!));
+            Assert.Equal(Nuspec, ReadText(archive.GetEntry("lib/app/pkg.version")!));
             Assert.Equal("<Relationships />", ReadText(archive.GetEntry("_rels/.rels")!));
-            Assert.Equal(squirrel, ReadBytes(archive.GetEntry("lib/app/Squirrel.exe")!));
+            Assert.Equal(updater, ReadBytes(archive.GetEntry("lib/app/Update.exe")!));
             Assert.Empty(ReadBytes(archive.GetEntry("setup.ico")!));
-            Assert.Equal(new DateTime(1980, 1, 1), archive.GetEntry("lib/app/sq.version")!.LastWriteTime.DateTime);
+            Assert.Equal(new DateTime(1980, 1, 1), archive.GetEntry("lib/app/pkg.version")!.LastWriteTime.DateTime);
 
             var zstdEntry = archive.GetEntry("lib/app/payload.bin")!;
             Assert.Equal(payload.Length, zstdEntry.Length);
@@ -205,7 +207,7 @@ public class ZstdZipTests
         var package = new ZipPackage(zip, loadUpdateExe: true);
         Assert.Equal("ZstdZipApp", package.Id);
         Assert.Equal("1.2.3", package.Version.ToString());
-        Assert.Equal(squirrel, package.UpdateExeBytes);
+        Assert.Equal(updater, package.UpdateExeBytes);
 
         var outDir = Path.Combine(temp, "out");
         ZstdZip.ExtractToDirectory(null, zip, outDir);
@@ -268,8 +270,8 @@ public class ZstdZipTests
         AssertTreesEqual(src, outDir);
 
         using var archive = ZipFile.OpenRead(zip);
-        Assert.Equal(Nuspec, ReadText(archive.GetEntry("lib/app/sq.version")!));
-        Assert.Equal(File.ReadAllBytes(Path.Combine(src, "lib", "app", "Squirrel.exe")), ReadBytes(archive.GetEntry("lib/app/Squirrel.exe")!));
+        Assert.Equal(Nuspec, ReadText(archive.GetEntry("lib/app/pkg.version")!));
+        Assert.Equal(File.ReadAllBytes(Path.Combine(src, "lib", "app", "Update.exe")), ReadBytes(archive.GetEntry("lib/app/Update.exe")!));
         Assert.Equal(5 * 1024 * 1024, archive.GetEntry("lib/app/nested/deeper/large_compressible.bin")!.Length);
     }
 

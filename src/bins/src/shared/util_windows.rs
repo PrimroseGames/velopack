@@ -1,10 +1,7 @@
 use anyhow::{bail, Result};
-use regex::Regex;
-use semver::Version;
 use std::{
     collections::HashMap,
     ffi::OsString,
-    fs,
     path::{Path, PathBuf},
 };
 use velopack::{locator::VelopackLocator, process, wide_strings::wide_to_os_string};
@@ -116,87 +113,6 @@ pub fn start_package(locator: &VelopackLocator, exe_args: Option<Vec<OsString>>,
     }
     process::run_process(exe_to_execute, exe_args.unwrap_or_default(), Some(current), true, Some(environment))?;
     Ok(())
-}
-
-pub fn get_app_prefixed_folders<P: AsRef<Path>>(parent_path: P) -> Result<Vec<PathBuf>> {
-    let parent_path = parent_path.as_ref();
-    let re = Regex::new(r"(?i)^app-")?;
-    let mut folders = Vec::new();
-    // Squirrel.Windows and Clowd.Squirrel V2
-    for entry in fs::read_dir(parent_path)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if re.is_match(name) {
-                    folders.push(path);
-                }
-            }
-        }
-    }
-    // Clowd.Squirrel V3
-    let staging_dir = parent_path.join("staging");
-    if staging_dir.exists() {
-        for entry in fs::read_dir(&staging_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if re.is_match(name) {
-                        folders.push(path);
-                    }
-                }
-            }
-        }
-    }
-    Ok(folders)
-}
-
-pub fn get_latest_app_version_folder<P: AsRef<Path>>(parent_path: P) -> Result<Option<(PathBuf, Version)>> {
-    let mut latest_version: Option<Version> = None;
-    let mut latest_folder: Option<PathBuf> = None;
-    for entry in get_app_prefixed_folders(&parent_path)? {
-        if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
-            if let Some(version) = parse_version_from_folder_name(name) {
-                if latest_version.is_none() || version > latest_version.clone().unwrap() {
-                    latest_version = Some(version);
-                    latest_folder = Some(entry);
-                }
-            }
-        }
-    }
-    Ok(latest_folder.zip(latest_version))
-}
-
-pub fn has_app_prefixed_folder<P: AsRef<Path>>(parent_path: P) -> bool {
-    match get_app_prefixed_folders(parent_path) {
-        Ok(folders) => !folders.is_empty(),
-        Err(e) => {
-            warn!("Failed to check for app-prefixed folders: {}", e);
-            false
-        }
-    }
-}
-
-pub fn delete_app_prefixed_folders<P: AsRef<Path>>(parent_path: P) {
-    match get_app_prefixed_folders(parent_path) {
-        Ok(folders) => {
-            for folder in folders {
-                if let Err(e) = super::retry_io(|| remove_dir_all::remove_dir_all(&folder)) {
-                    warn!("Failed to delete app-prefixed folder: {} ({})", folder.display(), e);
-                } else {
-                    info!("Deleted app-prefixed folder: {}", folder.display());
-                }
-            }
-        }
-        Err(e) => {
-            warn!("Failed to find app-prefixed folders: {}", e);
-        }
-    }
-}
-
-fn parse_version_from_folder_name(folder_name: &str) -> Option<Version> {
-    folder_name.strip_prefix("app-").and_then(|v| Version::parse(v).ok())
 }
 
 #[test]

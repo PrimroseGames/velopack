@@ -217,17 +217,6 @@ public abstract class GitReleaseUploadCommandRunner<TOpt, TValidator>(ILogger lo
             },
             "Uploading " + releasesFileName);
 
-        if (options.Channel == DefaultName.GetDefaultChannel(RuntimeOs.Windows)) {
-            var legacyReleasesContent = ReleaseEntryHelper.GetLegacyMigrationReleaseFeedString(feed);
-            var legacyReleasesBytes = Encoding.UTF8.GetBytes(legacyReleasesContent);
-            await Retry.RetryAsync(
-                Log,
-                async () => {
-                    await client.UploadAssetAsync(release, "RELEASES", new MemoryStream(legacyReleasesBytes), "application/octet-stream", TimeSpan.FromMinutes(5));
-                },
-                "Uploading legacy RELEASES (compatibility)");
-        }
-
         // convert draft to full release
         if (options.Publish) {
             if (release.Draft) {

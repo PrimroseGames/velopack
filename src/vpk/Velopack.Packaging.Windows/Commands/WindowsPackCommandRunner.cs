@@ -93,7 +93,15 @@ public class WindowsPackCommandRunner : PackageBuilder<WindowsPackOptions, Windo
             editor.Commit();
         }
 
-        File.Copy(updatePath, Path.Combine(packDir, "Squirrel.exe"), true);
+        var appUpdater = Directory.EnumerateFileSystemEntries(packDir)
+            .FirstOrDefault(f => string.Equals(Path.GetFileName(f), CoreUtil.UpdaterFileName, StringComparison.OrdinalIgnoreCase));
+        if (appUpdater != null) {
+            throw new UserInfoException(
+                $"The pack directory contains '{Path.GetFileName(appUpdater)}' at its root. That name is reserved for the updater " +
+                $"Velopack adds to the package; rename or move the file.");
+        }
+
+        File.Copy(updatePath, Path.Combine(packDir, CoreUtil.UpdaterFileName), false);
 
         // create a stub for portable / MSI packages. The stub is named after the
         // final launcher name (packTitle) rather than the main exe, so that when the
@@ -251,10 +259,10 @@ public class WindowsPackCommandRunner : PackageBuilder<WindowsPackOptions, Windo
 
         if (Options.BuildMsi && VelopackRuntimeInfo.IsWindows) {
             var dir = TempDir.CreateSubdirectory("MsiPackage");
-            File.Copy(Path.Combine(packDir, "Squirrel.exe"), Path.Combine(dir.FullName, "Update.exe"), true);
+            File.Copy(Path.Combine(packDir, CoreUtil.UpdaterFileName), Path.Combine(dir.FullName, "Update.exe"), true);
             var current = dir.CreateSubdirectory("current");
             CopyFiles(new DirectoryInfo(packDir), current, CoreUtil.CreateProgressDelegate(msiProgress, 0, 45));
-            File.Delete(Path.Combine(current.FullName, "Squirrel.exe"));
+            File.Delete(Path.Combine(current.FullName, CoreUtil.UpdaterFileName));
 
             // move the stub to the root of the MSI package. With --noStub there is none, and
             // the msi template targets current\<main exe> instead.
@@ -285,12 +293,12 @@ public class WindowsPackCommandRunner : PackageBuilder<WindowsPackOptions, Windo
     protected override async Task CreatePortablePackage(Action<int> progress, string packDir, string outputPath)
     {
         var dir = TempDir.CreateSubdirectory("CreatePortablePackage");
-        File.Copy(Path.Combine(packDir, "Squirrel.exe"), Path.Combine(dir.FullName, "Update.exe"), true);
+        File.Copy(Path.Combine(packDir, CoreUtil.UpdaterFileName), Path.Combine(dir.FullName, "Update.exe"), true);
         var current = dir.CreateSubdirectory("current");
 
         CopyFiles(new DirectoryInfo(packDir), current, CoreUtil.CreateProgressDelegate(progress, 0, 30));
 
-        File.Delete(Path.Combine(current.FullName, "Squirrel.exe"));
+        File.Delete(Path.Combine(current.FullName, CoreUtil.UpdaterFileName));
 
         // move the stub to the root of the portable package. With --noStub there is
         // none to move, and the package root holds only Update.exe and current/.

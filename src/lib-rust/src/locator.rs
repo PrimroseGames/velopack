@@ -1,5 +1,6 @@
 use crate::{
     bundle::{self, Manifest},
+    file_manifest::VERSION_FILE_NAME,
     lockfile::LockFile,
     misc, Error,
 };
@@ -383,7 +384,7 @@ pub fn create_config_from_root_dir<P: AsRef<std::path::Path>>(root_dir: P) -> Ve
         RootAppDir: root_dir.to_path_buf(),
         UpdateExePath: root_dir.join("Update.exe"),
         PackagesDir: root_dir.join("packages"),
-        ManifestPath: root_dir.join("current").join("sq.version"),
+        ManifestPath: root_dir.join("current").join(VERSION_FILE_NAME),
         CurrentBinaryDir: root_dir.join("current"),
         IsPortable: root_dir.join(".portable").exists(),
     }
@@ -504,7 +505,7 @@ pub fn auto_locate_app_manifest(context: LocationContext) -> Result<VelopackLoca
     let mount_dir = PathBuf::from(search_string[..idx].to_string());
     let contents_dir = mount_dir.join("usr").join("bin");
     let update_exe_path = contents_dir.join("UpdateNix");
-    let metadata_path = contents_dir.join("sq.version");
+    let metadata_path = contents_dir.join(VERSION_FILE_NAME);
 
     if !update_exe_path.exists() {
         return Err(Error::NotInstalled(format!(
@@ -593,8 +594,8 @@ pub fn auto_locate_app_manifest(context: LocationContext) -> Result<VelopackLoca
     let root_app_dir = PathBuf::from(&path);
     let contents_dir = root_app_dir.join("Contents").join("MacOS");
     let update_exe_path = contents_dir.join("UpdateMac");
-    let metadata_path = contents_dir.join("sq.version");
-    let resources_metadata_path = root_app_dir.join("Contents").join("Resources").join("sq.version");
+    let metadata_path = contents_dir.join(VERSION_FILE_NAME);
+    let resources_metadata_path = root_app_dir.join("Contents").join("Resources").join(VERSION_FILE_NAME);
 
     if !update_exe_path.exists() {
         return Err(Error::NotInstalled("UpdateMac does not exist in the expected path".to_owned()));
@@ -641,24 +642,116 @@ fn read_current_manifest(nuspec_path: &Path) -> Result<Manifest, Error> {
     )))
 }
 
-/// Returns all full packages (path + manifest) found in the given directory.
-pub fn find_local_full_packages(packages_dir: &Path) -> Vec<(PathBuf, Manifest)> {
-    let packages_dir_str = packages_dir.to_string_lossy();
-    info!("Searching for local packages in: {:?}", packages_dir_str);
+/// Extension of a staged update folder in the packages directory: `<Name>-full.staged` for `<Name>-full.nupkg`.
+pub const STAGED_EXTENSION: &str = "staged";
+/// Extension of a download or staged folder that is still being written.
+pub const PARTIAL_EXTENSION: &str = "partial";
+/// Folder of a staged update holding the new `current` contents.
+pub const STAGED_APP_DIR: &str = "app";
+/// Folder of a staged update holding files for the install root.
+pub const STAGED_ROOT_DIR: &str = "root";
+
+/// The staged update folder that stands in for the full package at `package_path`.
+pub fn staged_update_dir(package_path: &Path) -> PathBuf {
+    package_path.with_extension(STAGED_EXTENSION)
+}
+
+/// Where a pending update came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalUpdateKind {
+    /// A full package, applied by extracting it.
+    Package,
+    /// A staged update folder, applied by renaming its `app` folder into place.
+    Staged,
+}
+
+/// A full package or staged update folder in the packages directory.
+#[derive(Debug, Clone)]
+pub struct LocalUpdate {
+    /// Path of the package file or staged folder.
+    pub path: PathBuf,
+    /// The version manifest of the update.
+    pub manifest: Manifest,
+    /// Whether `path` is a package or a staged folder.
+    pub kind: LocalUpdateKind,
+}
+
+impl LocalUpdate {
+    /// The full package file name this update stands for: a staged folder's name with `.nupkg` in place of `.staged`.
+    pub fn package_file_name(&self) -> String {
+        let name = match self.kind {
+            LocalUpdateKind::Package => self.path.file_name(),
+            LocalUpdateKind::Staged => self.path.file_stem(),
+        };
+        let name = name.map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        match self.kind {
+            LocalUpdateKind::Package => name,
+            LocalUpdateKind::Staged => format!("{}.nupkg", name),
+        }
+    }
+}
+
+/// Reads the version manifest of a staged update folder.
+pub fn read_staged_manifest(staged_dir: &Path) -> Result<Manifest, Error> {
+    read_current_manifest(&staged_dir.join(STAGED_APP_DIR).join(VERSION_FILE_NAME))
+}
+
+/// Returns every readable full package (`*-full.nupkg`) and staged update folder (`*.staged`) in the given
+/// directory. Unreadable packages, staged folders without a readable version manifest and partial downloads are left out.
+pub fn find_local_updates(packages_dir: &Path) -> Vec<LocalUpdate> {
+    info!("Searching for local updates in: {:?}", packages_dir);
     let mut results = Vec::new();
-    let search_glob = format!("{}/*-full.nupkg", packages_dir_str);
-    if let Ok(paths) = glob::glob(search_glob.as_str()) {
-        for path in paths.into_iter().flatten() {
-            trace!("Checking package: '{:?}'", path);
-            if let Ok(mut bun) = bundle::load_bundle_from_file(&path) {
-                if let Ok(mani) = bun.read_manifest() {
-                    info!("Found {}: '{:?}'", mani.version, path);
-                    results.push((path, mani));
+    let entries = match std::fs::read_dir(packages_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            debug!("Unable to read packages directory {:?}: {}", packages_dir, e);
+            return results;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let found = if is_dir && name.ends_with(&format!(".{}", STAGED_EXTENSION)) {
+            match read_staged_manifest(&path) {
+                Ok(manifest) => Some((manifest, LocalUpdateKind::Staged)),
+                Err(e) => {
+                    warn!("Ignoring staged update {:?}: {}", path, e);
+                    None
                 }
             }
+        } else if !is_dir && name.ends_with("-full.nupkg") {
+            bundle::load_bundle_from_file(&path)
+                .and_then(|mut b| b.read_manifest())
+                .ok()
+                .map(|m| (m, LocalUpdateKind::Package))
+        } else {
+            None
+        };
+        if let Some((manifest, kind)) = found {
+            info!("Found {} ({:?}): '{:?}'", manifest.version, kind, path);
+            results.push(LocalUpdate { path, manifest, kind });
         }
     }
     results
+}
+
+/// Orders updates by version, a staged folder above a package of the same version.
+fn local_update_order(a: &LocalUpdate, b: &LocalUpdate) -> std::cmp::Ordering {
+    a.manifest
+        .version
+        .cmp(&b.manifest.version)
+        .then_with(|| (a.kind == LocalUpdateKind::Staged).cmp(&(b.kind == LocalUpdateKind::Staged)))
+}
+
+/// Returns the highest version among the given updates; a staged folder wins a tie with a package.
+pub fn latest_local_update(updates: &[LocalUpdate]) -> Option<&LocalUpdate> {
+    updates.iter().max_by(|a, b| local_update_order(a, b))
+}
+
+/// Returns the newest full package or staged update folder in the given directory.
+pub fn find_latest_local_update(packages_dir: &Path) -> Option<LocalUpdate> {
+    latest_local_update(&find_local_updates(packages_dir)).cloned()
 }
 
 /// Trims `value` and returns it, or None if nothing but whitespace remains. The nuspec writer wraps
@@ -672,11 +765,112 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
     }
 }
 
-/// Returns the path and manifest of the latest full package in the given directory.
-pub fn find_latest_full_package(packages_dir: &Path) -> Option<(PathBuf, Manifest)> {
-    find_local_full_packages(packages_dir)
-        .into_iter()
-        .max_by(|(_, a), (_, b)| a.version.cmp(&b.version))
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    pub fn test_nuspec(id: &str, version: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+  <metadata>
+    <id>{id}</id>
+    <version>{version}</version>
+    <title>{id}</title>
+    <authors>test</authors>
+    <description>test</description>
+    <mainExe>test.exe</mainExe>
+  </metadata>
+</package>"#
+        )
+    }
+
+    /// Writes a minimal `<id>-<version>-full.nupkg` (a zip holding only a nuspec).
+    pub fn write_test_nupkg(dir: &Path, id: &str, version: &str) -> PathBuf {
+        let path = dir.join(format!("{}-{}-full.nupkg", id, version));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file(format!("{}.nuspec", id), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(test_nuspec(id, version).as_bytes()).unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    /// Writes a minimal `<id>-<version>-full.staged` folder holding `app/pkg.version`.
+    pub fn write_test_staged(dir: &Path, id: &str, version: &str) -> PathBuf {
+        let path = dir.join(format!("{}-{}-full.staged", id, version));
+        let app = path.join(super::STAGED_APP_DIR);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(super::VERSION_FILE_NAME), test_nuspec(id, version)).unwrap();
+        path
+    }
+}
+
+#[test]
+fn test_find_latest_local_update_prefers_higher_version_then_staged() {
+    use test_support::*;
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let dir = tmp_dir.path();
+
+    let pkg_2 = write_test_nupkg(dir, "TestApp", "2.0.0");
+    let staged_1 = write_test_staged(dir, "TestApp", "1.0.0");
+    let latest = find_latest_local_update(dir).unwrap();
+    assert_eq!(latest.path, pkg_2);
+    assert_eq!(latest.kind, LocalUpdateKind::Package);
+    assert_eq!(latest.package_file_name(), "TestApp-2.0.0-full.nupkg");
+
+    let staged_3 = write_test_staged(dir, "TestApp", "3.0.0");
+    let latest = find_latest_local_update(dir).unwrap();
+    assert_eq!(latest.path, staged_3);
+    assert_eq!(latest.kind, LocalUpdateKind::Staged);
+    assert_eq!(latest.manifest.version, Version::new(3, 0, 0));
+    assert_eq!(latest.package_file_name(), "TestApp-3.0.0-full.nupkg");
+
+    // a tie goes to the staged folder, whichever is found first
+    let pkg_3 = write_test_nupkg(dir, "TestApp", "3.0.0");
+    assert_eq!(find_latest_local_update(dir).unwrap().path, staged_3);
+    std::fs::remove_dir_all(&staged_3).unwrap();
+    assert_eq!(find_latest_local_update(dir).unwrap().path, pkg_3);
+    assert_eq!(find_local_updates(dir).len(), 3);
+    assert!(staged_1.is_dir());
+}
+
+#[test]
+fn test_find_local_updates_ignores_partial_and_garbage() {
+    use test_support::*;
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let dir = tmp_dir.path();
+
+    // a staged folder still being built
+    let partial = write_test_staged(dir, "TestApp", "5.0.0");
+    std::fs::rename(&partial, dir.join("TestApp-5.0.0-full.staged.partial")).unwrap();
+    // a partial download
+    std::fs::write(dir.join("TestApp-6.0.0-full.partial"), b"abc").unwrap();
+    // a staged folder with no version manifest, and one whose manifest does not parse
+    std::fs::create_dir_all(dir.join("TestApp-7.0.0-full.staged").join("app")).unwrap();
+    let bad = write_test_staged(dir, "TestApp", "8.0.0");
+    std::fs::write(bad.join("app").join(VERSION_FILE_NAME), b"<package/>").unwrap();
+    // a file named like a staged folder
+    std::fs::write(dir.join("TestApp-9.0.0-full.staged"), b"abc").unwrap();
+    // a delta package
+    std::fs::copy(write_test_nupkg(dir, "TestApp", "10.0.0"), dir.join("TestApp-10.0.0-delta.nupkg")).unwrap();
+    std::fs::remove_file(dir.join("TestApp-10.0.0-full.nupkg")).unwrap();
+
+    assert!(find_local_updates(dir).is_empty());
+    assert!(find_latest_local_update(dir).is_none());
+
+    let pkg = write_test_nupkg(dir, "TestApp", "1.0.0");
+    assert_eq!(find_latest_local_update(dir).unwrap().path, pkg);
+    assert!(find_latest_local_update(&dir.join("missing")).is_none());
+}
+
+#[test]
+fn test_staged_update_dir_replaces_the_package_extension() {
+    assert_eq!(
+        staged_update_dir(Path::new("C:/pkgs/App-1.2.3-full.nupkg")),
+        PathBuf::from("C:/pkgs/App-1.2.3-full.staged")
+    );
 }
 
 #[test]

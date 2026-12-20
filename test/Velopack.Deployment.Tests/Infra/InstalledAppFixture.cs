@@ -106,8 +106,8 @@ public sealed class InstalledAppFixture
         Directory.CreateDirectory(currentDir);
         Directory.CreateDirectory(packagesDir);
 
-        var manifestPath = Path.Combine(currentDir, "sq.version");
-        ExtractSqVersion(FullNupkgPath(InstalledVersion), manifestPath);
+        var manifestPath = Path.Combine(currentDir, "pkg.version");
+        ExtractVersionManifest(FullNupkgPath(InstalledVersion), manifestPath);
 
         var updateExeName = OperatingSystem.IsWindows() ? "Update.exe" : OperatingSystem.IsMacOS() ? "UpdateMac" : "UpdateNix";
         var updateExePath = Path.Combine(rootDir, updateExeName);
@@ -134,17 +134,17 @@ public sealed class InstalledAppFixture
             logger: logger);
     }
 
-    private static void ExtractSqVersion(string nupkgPath, string destPath)
+    private static void ExtractVersionManifest(string nupkgPath, string destPath)
     {
         using var archive = ZipFile.OpenRead(nupkgPath);
         // Prefer the canonical path, else the root {PackId}.nuspec: packaging writes both from the same
         // GenerateNuspecContent(), and both are Deflate. Linux and macOS packages keep sq.version elsewhere
         // under lib/app, where entries are zstd and System.IO.Compression cannot open them.
-        var entry = archive.GetEntry("lib/app/sq.version")
+        var entry = archive.GetEntry("lib/app/pkg.version")
             ?? archive.Entries
                 .FirstOrDefault(e => !e.FullName.Replace('\\', '/').Contains('/') &&
                     e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase))
-            ?? throw new FileNotFoundException($"sq.version (or root .nuspec) not found inside {nupkgPath}");
+            ?? throw new FileNotFoundException($"pkg.version (or root .nuspec) not found inside {nupkgPath}");
         entry.ExtractToFile(destPath, overwrite: true);
     }
 

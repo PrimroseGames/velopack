@@ -223,13 +223,6 @@ public abstract class ObjectUploadCommandRunner<TOpt, TValidator>(ILogger logger
         var releasesName = CoreUtil.GetVeloReleaseIndexName(options.Channel);
         await client.UploadObject(releasesName, new FileInfo(tmpReleases), true, noCache: true);
 
-#pragma warning disable CS0612 // Type or member is obsolete
-        var legacyKey = CoreUtil.GetReleasesFileName(options.Channel);
-#pragma warning restore CS0612 // Type or member is obsolete
-        using var _2 = TempUtil.GetTempFileName(out var tmpReleases2);
-        File.WriteAllText(tmpReleases2, ReleaseEntryHelper.GetLegacyMigrationReleaseFeedString(newReleaseFeed));
-        await client.UploadObject(legacyKey, new FileInfo(tmpReleases2), true, noCache: true);
-
         if (toDelete.Length > 0) {
             Log.Info($"Retention policy about to delete {toDelete.Length} release(s)...");
             foreach (var del in toDelete) {

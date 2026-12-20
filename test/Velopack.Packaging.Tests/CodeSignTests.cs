@@ -216,7 +216,7 @@ public class CodeSignTests
         var files = new[] {
             Path.Combine(dir, "PcanView.exe"),
             Path.Combine(dir, "Bus Monitor.exe"),
-            Path.Combine(dir, "Squirrel.exe"),
+            Path.Combine(dir, "Update.exe"),
             Path.Combine(dir, "Bus Monitor_ExecutionStub.exe"),
         };
         foreach (var f in files) File.WriteAllText(f, "");
@@ -294,7 +294,7 @@ public class CodeSignTests
         var files = new[] {
             Path.Combine(dir, "PcanView.exe"),
             Path.Combine(dir, "Bus Monitor.exe"),
-            Path.Combine(dir, "Squirrel.exe"),
+            Path.Combine(dir, "Update.exe"),
             Path.Combine(dir, "Bus Monitor_ExecutionStub.exe"),
         };
         foreach (var f in files) File.WriteAllText(f, "");
@@ -426,7 +426,7 @@ public class CodeSignTests
         var files = new[] {
             Path.Combine(dir, "PcanView.exe"),
             Path.Combine(dir, "Bus Monitor.exe"),
-            Path.Combine(dir, "Squirrel.exe"),
+            Path.Combine(dir, "Update.exe"),
             Path.Combine(dir, "Bus Monitor_ExecutionStub.exe"),
         };
         foreach (var f in files) File.WriteAllText(f, "dummy");

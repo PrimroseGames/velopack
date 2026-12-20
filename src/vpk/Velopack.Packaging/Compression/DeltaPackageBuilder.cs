@@ -70,25 +70,25 @@ public class DeltaPackageBuilder
         var veloLogger = _logger.ToVelopackLogger();
 
         var newCentral = ZstdZipReader.ReadCentralDirectory(newFile);
-        SqManifest newManifest;
+        FileManifest newManifest;
         using (var zip = new FileStream(newFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1)) {
-            newManifest = SqManifest.ReadFromPackage(zip, newCentral)
+            newManifest = FileManifest.ReadFromPackage(zip, newCentral)
                           ?? throw new UserInfoException(
-                              $"'{Path.GetFileName(newFile)}' has no {SqManifest.FileName}, so it was not packed by this version of vpk. "
+                              $"'{Path.GetFileName(newFile)}' has no {FileManifest.FileName}, so it was not packed by this version of vpk. "
                               + "Pack it again to build a delta to it.");
         }
 
         var newApp = MatchManifestToEntries(newManifest, newCentral, newFile);
 
         var baseCentral = ZstdZipReader.ReadCentralDirectory(baseFile);
-        SqManifest? baseManifest;
+        FileManifest? baseManifest;
         using (var zip = new FileStream(baseFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1)) {
-            baseManifest = SqManifest.ReadFromPackage(zip, baseCentral);
+            baseManifest = FileManifest.ReadFromPackage(zip, baseCentral);
         }
 
         if (baseManifest == null) {
-            _logger.Info($"'{Path.GetFileName(baseFile)}' has no {SqManifest.FileName}; deriving one by hashing its files.");
-            baseManifest = SqManifest.DeriveFromPackage(baseFile);
+            _logger.Info($"'{Path.GetFileName(baseFile)}' has no {FileManifest.FileName}; deriving one by hashing its files.");
+            baseManifest = FileManifest.DeriveFromPackage(baseFile);
         }
 
         var baseApp = MatchManifestToEntries(baseManifest, baseCentral, baseFile);
@@ -123,7 +123,7 @@ public class DeltaPackageBuilder
             if (!ce.Name.StartsWith(AppPrefix, StringComparison.Ordinal)) entries.Add(ZstdZipEntry.Raw(newFile, ce));
         }
 
-        entries.Add(ZstdZipEntry.FromText(ZstdZip.DeltaEntryName, $"sqdelta 1\nbase\t{baseManifest.Sha256}\n"));
+        entries.Add(ZstdZipEntry.FromText(ZstdZip.DeltaEntryName, $"pkgdelta 1\nbase\t{baseManifest.Sha256}\n"));
 
         long patchBytes = 0, wholeBytes = 0;
         foreach (var c in changed) {
@@ -141,7 +141,7 @@ public class DeltaPackageBuilder
         }
 
         ZstdZip.SortEntries(entries);
-        entries.Add(ZstdZipEntry.Raw(newFile, newCentral.Last(e => e.Name == SqManifest.EntryName)));
+        entries.Add(ZstdZipEntry.Raw(newFile, newCentral.Last(e => e.Name == FileManifest.EntryName)));
 
         ZstdZip.Write(outputFile, entries, new ZstdZipWriterOptions(), CoreUtil.CreateProgressDelegate(progress, 90, 100), veloLogger);
         progress(100);
@@ -232,7 +232,7 @@ public class DeltaPackageBuilder
     }
 
     private static bool IsPatchable(string path, CentralEntry baseEntry, CentralEntry newEntry) =>
-        path != "Squirrel.exe"
+        path != CoreUtil.UpdaterFileName
         && !path.EndsWith("_ExecutionStub.exe", StringComparison.Ordinal)
         && path != CoreUtil.SpecVersionFileName
         && baseEntry.UncompressedSize > 0
@@ -240,11 +240,11 @@ public class DeltaPackageBuilder
         && Zstd.CanPatchFrom(baseEntry.UncompressedSize);
 
     /// <summary>Maps each manifest path to its zip entry, checking the manifest and the package's lib/app/ files agree.</summary>
-    private static Dictionary<string, CentralEntry> MatchManifestToEntries(SqManifest manifest, List<CentralEntry> central, string packageFile)
+    private static Dictionary<string, CentralEntry> MatchManifestToEntries(FileManifest manifest, List<CentralEntry> central, string packageFile)
     {
         var files = new Dictionary<string, CentralEntry>(StringComparer.Ordinal);
         foreach (var e in central) {
-            if (!e.Name.StartsWith(AppPrefix, StringComparison.Ordinal) || e.Name.EndsWith('/') || e.Name == SqManifest.EntryName) continue;
+            if (!e.Name.StartsWith(AppPrefix, StringComparison.Ordinal) || e.Name.EndsWith('/') || e.Name == FileManifest.EntryName) continue;
             if (!files.TryAdd(e.Name.Substring(AppPrefix.Length), e)) {
                 throw new InvalidDataException($"'{packageFile}' holds '{e.Name}' twice.");
             }
@@ -268,9 +268,9 @@ public class DeltaPackageBuilder
         return files;
     }
 
-    private sealed class ChangedFile(SqManifestEntry manifest, CentralEntry? baseEntry, CentralEntry newEntry)
+    private sealed class ChangedFile(FileManifestEntry manifest, CentralEntry? baseEntry, CentralEntry newEntry)
     {
-        public SqManifestEntry Manifest { get; } = manifest;
+        public FileManifestEntry Manifest { get; } = manifest;
         public CentralEntry? Base { get; } = baseEntry;
         public CentralEntry New { get; } = newEntry;
         public string? PatchFile { get; set; }

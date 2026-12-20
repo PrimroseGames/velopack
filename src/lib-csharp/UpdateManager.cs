@@ -142,10 +142,16 @@ namespace Velopack
             EnsureInstalled();
             var installedVer = CurrentVersion!;
             var stagedUserId = Locator.GetOrCreateStagedUserId();
-            var latestLocalFull = Locator.GetLatestLocalFullPackage();
+            var installedRelease = new VelopackAsset {
+                PackageId = AppId,
+                Version = installedVer,
+                Type = VelopackAssetType.Full,
+                NotesMarkdown = CurrentReleaseNotesMarkdown,
+                NotesHTML = CurrentReleaseNotesHtml,
+            };
 
             Log.Debug("Retrieving latest release feed.");
-            var feedObj = await Source.GetReleaseFeed(Log, AppId, Channel, stagedUserId, latestLocalFull).ConfigureAwait(false);
+            var feedObj = await Source.GetReleaseFeed(Log, AppId, Channel, stagedUserId, installedRelease).ConfigureAwait(false);
             var feed = feedObj.Assets;
 
             var latestRemoteFull = feed.Where(r => r.Type == VelopackAssetType.Full).MaxByPolyfill(x => x.Version).FirstOrDefault();
@@ -157,7 +163,7 @@ namespace Velopack
             // there's a newer version available, easy.
             if (latestRemoteFull.Version > installedVer) {
                 Log.Info($"Found newer remote release available ({installedVer} -> {latestRemoteFull.Version}).");
-                return CreateDeltaUpdateStrategy(feed, latestLocalFull, latestRemoteFull);
+                return CreateDeltaUpdateStrategy(feed, installedRelease, latestRemoteFull);
             }
 
             // if the remote version is < than current version and downgrade is enabled
@@ -182,20 +188,20 @@ namespace Velopack
         }
 
         /// <summary>
-        /// Given a feed of releases, and the latest local full release, and the latest remote full release, this method will return a delta
+        /// Given a feed of releases, the installed release and the latest remote full release, this method will return a delta
         /// update strategy to be used by <see cref="DownloadUpdatesAsync(UpdateInfo, Action{int}?, CancellationToken)"/>.
         /// </summary>
-        protected virtual UpdateInfo CreateDeltaUpdateStrategy(VelopackAsset[] feed, VelopackAsset? latestLocalFull, VelopackAsset latestRemoteFull)
+        protected virtual UpdateInfo CreateDeltaUpdateStrategy(VelopackAsset[] feed, VelopackAsset? installedRelease, VelopackAsset latestRemoteFull)
         {
-            if (latestLocalFull == null) {
-                // TODO: for now, we're not trying to handle the case of building delta updates on top of an installation directory,
-                // but we can look at this in the future. Until then, Windows (installer) is the only thing which ships with a complete .nupkg
-                // so in all other cases, Velopack needs to download one full release before it can start using delta's.
-                Log.Info("There is no local/base package available for this update, so delta updates will be disabled.");
+            if (!SupportsDeltaUpdates) {
+                Log.Info("Delta updates are only used on Windows, so the full release will be downloaded.");
                 return new UpdateInfo(latestRemoteFull, false);
             }
 
-            EnsureInstalled();
+            if (installedRelease?.Version == null) {
+                Log.Info("The installed version is unknown, so delta updates will be disabled.");
+                return new UpdateInfo(latestRemoteFull, false);
+            }
 
             var matchingRemoteDelta = feed.Where(r => r.Type == VelopackAssetType.Delta && r.Version == latestRemoteFull.Version).FirstOrDefault();
             if (matchingRemoteDelta == null) {
@@ -203,13 +209,13 @@ namespace Velopack
                 return new UpdateInfo(latestRemoteFull, false);
             }
 
-            // if we have a local full release, we try to apply delta's from that version to target version.
-            SemanticVersion deltaFromVer = latestLocalFull.Version;
-
+            var deltaFromVer = installedRelease.Version;
             var deltas = feed.Where(r => r.Type == VelopackAssetType.Delta && r.Version > deltaFromVer && r.Version <= latestRemoteFull.Version)
+                .OrderBy(r => r.Version)
                 .ToArray();
+            var baseRelease = feed.FirstOrDefault(r => r.Type == VelopackAssetType.Full && r.Version == deltaFromVer) ?? installedRelease;
             Log.Debug($"Found {deltas.Length} delta release(s) between {deltaFromVer} and {latestRemoteFull.Version}.");
-            return new UpdateInfo(latestRemoteFull, false, latestLocalFull, deltas);
+            return new UpdateInfo(latestRemoteFull, false, baseRelease, deltas);
         }
 
         /// <inheritdoc cref="DownloadUpdatesAsync(UpdateInfo, Action{int}, CancellationToken)"/>
@@ -220,10 +226,11 @@ namespace Velopack
         }
 
         /// <summary>
-        /// Downloads the specified updates to the local app packages directory. If the update contains delta packages and ignoreDeltas=false, 
-        /// this method will attempt to unpack and prepare them. If there is no delta update available, or there is an error preparing delta 
-        /// packages, this method will fall back to downloading the full version of the update. This function will acquire a global update lock
-        /// so may fail if there is already another update operation in progress.
+        /// Downloads the specified update to the local app packages directory, ready for <see cref="ApplyUpdatesAndRestart(VelopackAsset, string[])"/>.
+        /// On Windows, when the update has delta packages, only those are downloaded and the new version is prepared next to the
+        /// installed app, so applying it later is quick. If there are no usable deltas, or preparing them fails, the full release
+        /// is downloaded instead. This function will acquire a global update lock so may fail if there is already another update
+        /// operation in progress.
         /// </summary>
         /// <param name="updates">The updates to download. Should be retrieved from <see cref="CheckForUpdates"/>.</param>
         /// <param name="progress">The progress callback. Will be called with values from 0-100.</param>
@@ -260,33 +267,25 @@ namespace Velopack
             using var _mut = await AcquireUpdateLock().ConfigureAwait(false);
 
             var completeFile = Locator.GetLocalPackagePath(targetRelease);
+            var stagedDir = Locator.GetLocalStagedPath(targetRelease);
             var incompleteFile = completeFile + ".partial";
 
-            // if the package already exists on disk, we can skip the download.
+            if (Directory.Exists(stagedDir)) {
+                Log.Info($"Update already staged on disk: '{stagedDir}', nothing to do.");
+                return;
+            }
+
             if (File.Exists(completeFile)) {
                 Log.Info($"Package already exists on disk: '{completeFile}', nothing to do.");
                 return;
             }
 
+            string? downloaded = null;
             try {
-                var deltasSize = updates.DeltasToTarget.Sum(x => x.Size);
-                var deltasCount = updates.DeltasToTarget.Count();
-
-                try {
-                    if (updates.BaseRelease?.FileName != null && deltasCount > 0) {
-                        if (deltasCount > MaximumDeltasBeforeFallback || deltasSize > targetRelease.Size) {
-                            Log.Info(
-                                $"There are too many delta's ({deltasCount} > {MaximumDeltasBeforeFallback}) or the sum of their size ({deltasSize} > {targetRelease.Size}) is too large. " +
-                                $"Only full update will be available.");
-                        } else {
-                            await DownloadAndApplyDeltaUpdates(updates, incompleteFile, progress, cancelToken).ConfigureAwait(false);
-                            IoUtil.MoveFile(incompleteFile, completeFile, true);
-                            Log.Info("Delta update download complete. Package moved to: " + completeFile);
-                            return; // success!
-                        }
-                    }
-                } catch (Exception ex) when (!VelopackRuntimeInfo.InUnitTestRunner) {
-                    Log.Warn(ex, "Unable to apply delta updates, falling back to full update.");
+                if (await TryStageDeltaUpdatesAsync(updates, stagedDir, reportProgress, cancelToken).ConfigureAwait(false)) {
+                    downloaded = stagedDir;
+                    reportProgress(100);
+                    return;
                 }
 
                 Log.Info($"Downloading full release ({targetRelease.FileName})");
@@ -296,33 +295,91 @@ namespace Velopack
                 await VerifyPackageChecksumAsync(targetRelease, incompleteFile).ConfigureAwait(false);
 
                 IoUtil.MoveFile(incompleteFile, completeFile, true);
+                downloaded = completeFile;
                 Log.Info("Full release download complete. Package moved to: " + completeFile);
-                reportProgress(100);
-            } finally {
-                if (VelopackRuntimeInfo.IsWindows && !cancelToken.IsCancellationRequested) {
-                    try {
-                        var updateExe = Locator.UpdateExePath;
-                        if (updateExe == null) {
-                            throw new InvalidOperationException("Update.exe path is null, cannot extract new Update.exe.");
-                        }
-                        Log.Info("Extracting new Update.exe to " + updateExe);
-                        var zip = new ZipPackage(completeFile, loadUpdateExe: true);
 
-                        if (zip.UpdateExeBytes == null) {
-                            Log.Error("Update.exe not found in package, skipping extraction.");
-                        } else {
-                            await IoUtil.RetryAsync(async () => {
-                                using var ms = new MemoryStream(zip.UpdateExeBytes);
-                                using var fs = File.Create(updateExe);
-                                await ms.CopyToAsync(fs).ConfigureAwait(false);
-                            }).ConfigureAwait(false);
-                        }
-                    } catch (Exception ex) {
-                        Log.Error(ex, "Failed to extract new Update.exe");
-                    }
+                if (VelopackRuntimeInfo.IsWindows) {
+                    await ExtractUpdateExeAsync(completeFile).ConfigureAwait(false);
                 }
 
-                CleanPackagesExcept(completeFile);
+                reportProgress(100);
+            } finally {
+                CleanPackagesExcept(downloaded);
+            }
+        }
+
+        /// <summary> Delta updates are staged next to the install, which only the Windows updater can apply. </summary>
+        internal virtual bool SupportsDeltaUpdates => VelopackRuntimeInfo.IsWindows;
+
+        // a stage rewrites and re-verifies the whole app folder; this only catches a hung updater
+        private static readonly TimeSpan StageTimeout = TimeSpan.FromMinutes(30);
+
+        private async Task<bool> TryStageDeltaUpdatesAsync(UpdateInfo updates, string stagedDir, Action<int> progress, CancellationToken cancelToken)
+        {
+            var targetRelease = updates.TargetFullRelease;
+            var deltas = updates.DeltasToTarget.OrderBy(d => d.Version).ToArray();
+            if (deltas.Length == 0) {
+                return false;
+            }
+
+            if (!SupportsDeltaUpdates) {
+                Log.Info("Delta updates are only used on Windows, so the full release will be downloaded.");
+                return false;
+            }
+
+            if (deltas[deltas.Length - 1].Version != targetRelease.Version) {
+                Log.Info($"The deltas do not reach {targetRelease.Version}, so the full release will be downloaded.");
+                return false;
+            }
+
+            var deltasSize = deltas.Sum(x => x.Size);
+            if (deltas.Length > MaximumDeltasBeforeFallback || deltasSize >= targetRelease.Size) {
+                Log.Info(
+                    $"There are too many deltas ({deltas.Length} > {MaximumDeltasBeforeFallback}) or the sum of their size ({deltasSize} >= {targetRelease.Size}) is too large. " +
+                    $"Only full update will be available.");
+                return false;
+            }
+
+            try {
+                var appDir = Locator.AppContentDir;
+                if (appDir == null || !File.Exists(Path.Combine(appDir, CoreUtil.FileManifestFileName))) {
+                    Log.Info($"The installed app has no {CoreUtil.FileManifestFileName}, so the full release will be downloaded.");
+                    return false;
+                }
+
+                await DownloadAndStageDeltaUpdates(updates, stagedDir, progress, cancelToken).ConfigureAwait(false);
+                Log.Info("Delta update staged at: " + stagedDir);
+                return true;
+            } catch (Exception ex) when (!cancelToken.IsCancellationRequested) {
+                Log.Warn(ex, "Unable to apply delta updates, falling back to full update.");
+                if (Directory.Exists(stagedDir)) {
+                    IoUtil.DeleteFileOrDirectoryHard(stagedDir, throwOnFailure: false, logger: Log);
+                }
+                return false;
+            }
+        }
+
+        private async Task ExtractUpdateExeAsync(string packageFile)
+        {
+            try {
+                var updateExe = Locator.UpdateExePath;
+                if (updateExe == null) {
+                    throw new InvalidOperationException("Update.exe path is null, cannot extract new Update.exe.");
+                }
+                Log.Info("Extracting new Update.exe to " + updateExe);
+                var zip = new ZipPackage(packageFile, loadUpdateExe: true);
+
+                if (zip.UpdateExeBytes == null) {
+                    Log.Error("Update.exe not found in package, skipping extraction.");
+                } else {
+                    await IoUtil.RetryAsync(async () => {
+                        using var ms = new MemoryStream(zip.UpdateExeBytes);
+                        using var fs = File.Create(updateExe);
+                        await ms.CopyToAsync(fs).ConfigureAwait(false);
+                    }).ConfigureAwait(false);
+                }
+            } catch (Exception ex) {
+                Log.Error(ex, "Failed to extract new Update.exe");
             }
         }
 
@@ -369,14 +426,14 @@ namespace Velopack
         }
 
         /// <summary>
-        /// Given a folder containing the extracted base package, and a list of delta updates, downloads and applies the 
-        /// delta updates to the base package.
+        /// Downloads the delta updates and builds the new version from the installed app and those deltas in
+        /// <paramref name="stagedDir"/>, where applying the update picks it up. Throws if the update could not be staged.
         /// </summary>
-        /// <param name="updates">An update object containing one or more delta's</param>
-        /// <param name="targetFile">The reconstructed full update after all delta's are applied</param>
-        /// <param name="progress">A callback reporting process of delta application progress (from 0-100).</param>
+        /// <param name="updates">An update object containing one or more deltas.</param>
+        /// <param name="stagedDir">The folder the new version is staged in.</param>
+        /// <param name="progress">A callback reporting progress (from 0-100).</param>
         /// <param name="cancelToken">A token to use to cancel the request.</param>
-        protected virtual async Task DownloadAndApplyDeltaUpdates(UpdateInfo updates, string targetFile, Action<int> progress,
+        protected virtual async Task DownloadAndStageDeltaUpdates(UpdateInfo updates, string stagedDir, Action<int> progress,
             CancellationToken cancelToken)
         {
             var releasesToDownload = updates.DeltasToTarget.OrderBy(d => d.Version).ToArray();
@@ -411,78 +468,106 @@ namespace Velopack
             }).ConfigureAwait(false);
 
             Log.Info("All delta packages downloaded and verified.");
-            Log.Info($"Applying {releasesToDownload.Length} patches to {updates.BaseRelease?.FileName}.");
+            Log.Info($"Staging {releasesToDownload.Length} delta(s) onto the installed app.");
 
-            // applying deltas accounts for 70%-100% of progress
-            var baseFile = Locator.GetLocalPackagePath(updates.BaseRelease!);
-            var args = new List<string> {
-                "patch",
-                "--old",
-                baseFile,
-                "--output",
-                targetFile
-            };
-
-            if (Locator.RootAppDir is { Length: > 0 }) {
-                args.Add("--root");
-                args.Add(Locator.RootAppDir);
+            // anything here is left from an interrupted stage
+            var partialDir = stagedDir + ".partial";
+            if (Directory.Exists(partialDir)) {
+                IoUtil.DeleteFileOrDirectoryHard(partialDir, logger: Log);
             }
+
+            var args = new List<string> {
+                "stage",
+                "--old-dir",
+                Path.GetFullPath(Locator.AppContentDir!),
+            };
 
             foreach (var x in releasesToDownload) {
                 args.Add("--delta");
-                args.Add(Locator.GetLocalPackagePath(x));
+                args.Add(Path.GetFullPath(Locator.GetLocalPackagePath(x)));
             }
 
-            var psi = new ProcessStartInfo(updateExe);
-            psi.UseShellExecute = true;
-            psi.AppendArgumentListSafe(args, out _);
-            psi.CreateNoWindow = true;
-            var p = psi.StartRedirectOutputToILogger(Log, VelopackLogLevel.Debug);
-            if (!p.WaitForExit((int) TimeSpan.FromMinutes(5).TotalMilliseconds)) {
-                p.Kill();
-                throw new TimeoutException("patch process timed out (5min).");
+            args.Add("--output-dir");
+            args.Add(Path.GetFullPath(stagedDir));
+
+            if (Locator.RootAppDir is { Length: > 0 }) {
+                args.Add("--rootDir");
+                args.Add(Locator.RootAppDir);
             }
 
-            if (p.ExitCode != 0) {
-                throw new Exception($"patch process failed with exit code {p.ExitCode}.");
+            var exitCode = await RunUpdaterAsync(updateExe, args, StageTimeout, cancelToken).ConfigureAwait(false);
+            if (exitCode != 0) {
+                throw new Exception($"stage process failed with exit code {exitCode}.");
+            }
+
+            if (!File.Exists(Path.Combine(stagedDir, CoreUtil.StagedAppDirName, CoreUtil.SpecVersionFileName))) {
+                throw new DirectoryNotFoundException($"stage process succeeded but '{stagedDir}' holds no {CoreUtil.SpecVersionFileName}.");
+            }
+
+            var newUpdateExe = Path.Combine(stagedDir, CoreUtil.StagedRootDirName, CoreUtil.UpdaterFileName);
+            if (File.Exists(newUpdateExe)) {
+                try {
+                    Log.Info("Copying new Update.exe to " + updateExe);
+                    IoUtil.Retry(() => File.Copy(newUpdateExe, updateExe, true));
+                } catch (Exception ex) {
+                    Log.Error(ex, "Failed to copy new Update.exe");
+                }
+            }
+
+            foreach (var x in releasesToDownload) {
+                IoUtil.DeleteFileOrDirectoryHard(Locator.GetLocalPackagePath(x), throwOnFailure: false, logger: Log);
             }
 
             progress(100);
         }
 
         /// <summary>
-        /// Removes any incomplete files (.partial) and packages (.nupkg) from the packages directory that does not match
-        /// the provided asset. If assetToKeep is null, all packages will be deleted.
+        /// Runs the updater with <paramref name="args"/> and returns its exit code, killing it if it outlives
+        /// <paramref name="timeout"/> or <paramref name="cancelToken"/>.
         /// </summary>
-        protected virtual void CleanPackagesExcept(string? assetToKeep)
+        internal virtual async Task<int> RunUpdaterAsync(string updateExe, IReadOnlyList<string> args, TimeSpan timeout, CancellationToken cancelToken)
+        {
+            var psi = new ProcessStartInfo(updateExe) { CreateNoWindow = true };
+            psi.AppendArgumentListSafe(args, out var debugArgs);
+            Log.Debug($"Running: {updateExe} {debugArgs}");
+
+            using var p = psi.StartRedirectOutputToILogger(Log, VelopackLogLevel.Debug);
+            var exited = p.GetExitCodeAsync();
+            var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancelToken, timeoutCts.Token);
+            using (stopCts.Token.Register(() => stopped.TrySetResult(true))) {
+                if (await Task.WhenAny(exited, stopped.Task).ConfigureAwait(false) != exited) {
+                    try {
+#if NET5_0_OR_GREATER
+                        p.Kill(entireProcessTree: true);
+#else
+                        p.Kill();
+#endif
+                        p.WaitForExit(10_000);
+                    } catch (Exception ex) {
+                        Log.Warn(ex, "Failed to stop the updater.");
+                    }
+
+                    cancelToken.ThrowIfCancellationRequested();
+                    throw new TimeoutException($"{args[0]} process timed out ({timeout.TotalMinutes} min).");
+                }
+            }
+
+            return await exited.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Removes every downloaded package (.nupkg), staged update folder (.staged) and unfinished download (.partial)
+        /// from the packages directory, except <paramref name="pathToKeep"/>. If it is null, all of them are deleted.
+        /// </summary>
+        protected virtual void CleanPackagesExcept(string? pathToKeep)
         {
             try {
-                Log.Info("Cleaning up incomplete and delta packages from packages directory.");
-
-                var appPackageDir = Locator.PackagesDir!;
-                foreach (var l in Directory.EnumerateFiles(appPackageDir, "*.nupkg").ToArray()) {
-                    try {
-                        if (assetToKeep != null && PathUtil.FullPathEquals(l, assetToKeep)) {
-                            continue;
-                        }
-
-                        IoUtil.DeleteFileOrDirectoryHard(l);
-                        Log.Trace(l + " deleted.");
-                    } catch (Exception ex) {
-                        Log.Warn(ex, "Failed to delete partial package: " + l);
-                    }
-                }
-
-                foreach (var l in Directory.EnumerateFiles(appPackageDir, "*.partial").ToArray()) {
-                    try {
-                        IoUtil.DeleteFileOrDirectoryHard(l);
-                        Log.Trace(l + " deleted.");
-                    } catch (Exception ex) {
-                        Log.Warn(ex, "Failed to delete partial package: " + l);
-                    }
-                }
+                Log.Info("Cleaning up incomplete and unused packages from packages directory.");
+                Locator.DeletePackagesExcept(pathToKeep, includePartials: true);
             } catch (Exception ex) {
-                Log.Warn(ex, "Failed to clean up incomplete and delta packages.");
+                Log.Warn(ex, "Failed to clean up incomplete and unused packages.");
             }
         }
 

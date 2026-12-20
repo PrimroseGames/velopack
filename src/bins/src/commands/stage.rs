@@ -1,5 +1,6 @@
-use crate::shared::fastzip::PositionedFile;
+use crate::shared::{self, fastzip::PositionedFile};
 use anyhow::{anyhow, bail, Context, Result};
+use pretty_bytes_rust::pretty_bytes;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,9 +14,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use velopack::file_manifest::{
-    validate_relative_path, DeltaHeader, FileEntry, FileManifest, Sha256Hash, APP_ENTRY_PREFIX, DELTA_ENTRY_NAME, MANIFEST_ENTRY_NAME,
-    MANIFEST_FILE_NAME, PATCH_ENTRY_PREFIX,
+use velopack::{
+    file_manifest::{
+        validate_relative_path, DeltaHeader, FileEntry, FileManifest, Sha256Hash, APP_ENTRY_PREFIX, DELTA_ENTRY_NAME, MANIFEST_ENTRY_NAME,
+        MANIFEST_FILE_NAME, PATCH_ENTRY_PREFIX, UPDATER_FILE_NAME, VERSION_FILE_NAME,
+    },
+    locator::{PARTIAL_EXTENSION, STAGED_APP_DIR, STAGED_ROOT_DIR},
 };
 use walkdir::WalkDir;
 use zip::ZipArchive;
@@ -25,6 +29,15 @@ const IO_BUFFER: usize = 1024 * 1024;
 /// Patches running at once hold at most this much base and output window in memory, unless one alone needs more.
 const PATCH_MEMORY_BUDGET: u64 = 1024 * 1024 * 1024;
 
+/// Free space a stage needs beyond the files it writes, as a fixed amount plus a share of those files.
+const FREE_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+const FREE_SPACE_MARGIN_DIVISOR: u64 = 10;
+
+const STUB_SUFFIX: &str = "_ExecutionStub.exe";
+
+/// Folder inside the staging folder for intermediate patch results.
+const TEMP_DIR: &str = "tmp";
+
 /// What a stage did.
 #[derive(Debug, Default, Clone)]
 pub struct StageSummary {
@@ -32,6 +45,7 @@ pub struct StageSummary {
     pub copied: usize,
     pub extracted: usize,
     pub patched: usize,
+    pub to_root: usize,
     pub skipped: Vec<String>,
     pub bytes_written: u64,
     pub elapsed: Duration,
@@ -41,11 +55,12 @@ impl fmt::Display for StageSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} files: {} copied, {} extracted, {} patched, {} skipped; {} bytes written in {:.2}s",
+            "{} files: {} copied, {} extracted, {} patched, {} for the install root, {} skipped; {} bytes written in {:.2}s",
             self.files,
             self.copied,
             self.extracted,
             self.patched,
+            self.to_root,
             self.skipped.len(),
             self.bytes_written,
             self.elapsed.as_secs_f64()
@@ -53,9 +68,12 @@ impl fmt::Display for StageSummary {
     }
 }
 
-/// Builds the folder of the version the last delta leads to in `output_dir`, from an installed app folder
-/// (`old_dir`) and a chain of delta packages in version order. Every written file is checked against the final
-/// manifest. `output_dir` must not exist or be empty; on failure everything written to it is removed.
+/// Builds the staged update folder `output_dir` for the version the last delta leads to, from an installed app folder
+/// (`old_dir`) and a chain of delta packages in version order. `output_dir/app` becomes exactly the new app folder;
+/// `output_dir/root` holds the updater and launcher stubs the deltas carry, under the names they take at the install
+/// root. Every written file is checked against the final manifest. The folder is built under `<output_dir>.partial`
+/// and renamed to `output_dir` last, so `output_dir` exists only once complete. `output_dir` must not exist; a
+/// leftover `.partial` folder is replaced. On failure neither is left behind.
 pub fn stage<P: AsRef<Path>>(old_dir: &Path, deltas: &[P], output_dir: &Path) -> Result<StageSummary> {
     let started = Instant::now();
     if deltas.is_empty() {
@@ -64,22 +82,25 @@ pub fn stage<P: AsRef<Path>>(old_dir: &Path, deltas: &[P], output_dir: &Path) ->
     if !old_dir.is_dir() {
         bail!("Old app folder {:?} does not exist.", old_dir);
     }
-    check_output_dir(old_dir, output_dir)?;
+    let partial_dir = partial_dir_for(output_dir)?;
+    check_output_dir(old_dir, output_dir, &partial_dir)?;
+    #[cfg(target_os = "windows")]
+    super::apply_windows_impl::check_same_volume(output_dir.parent().unwrap_or(output_dir), old_dir)?;
 
     let chain = Chain::load(old_dir, deltas)?;
     let plan = chain.plan()?;
 
-    let created = !output_dir.exists();
-    fs::create_dir_all(output_dir).with_context(|| format!("Failed to create {:?}", output_dir))?;
-    let result = execute(&chain, &plan, output_dir);
-    if result.is_err() {
-        let removed = if created {
-            remove_dir_all::remove_dir_all(output_dir)
-        } else {
-            remove_dir_all::remove_dir_contents(output_dir)
-        };
-        if let Err(e) = removed {
-            error!("Failed to remove the partial output in {:?}: {}", output_dir, e);
+    remove_leftover(&partial_dir)?;
+    check_free_space(&partial_dir, &plan)?;
+
+    fs::create_dir_all(&partial_dir).with_context(|| format!("Failed to create {:?}", partial_dir))?;
+    let result = execute(&chain, &plan, &partial_dir).and_then(|summary| {
+        fs::rename(&partial_dir, output_dir).with_context(|| format!("Failed to move {:?} to {:?}", partial_dir, output_dir))?;
+        Ok(summary)
+    });
+    if result.is_err() && partial_dir.exists() {
+        if let Err(e) = remove_dir_all::remove_dir_all(&partial_dir) {
+            error!("Failed to remove the partial output in {:?}: {}", partial_dir, e);
         }
     }
     let mut summary = result?;
@@ -88,46 +109,90 @@ pub fn stage<P: AsRef<Path>>(old_dir: &Path, deltas: &[P], output_dir: &Path) ->
     Ok(summary)
 }
 
-fn check_output_dir(old_dir: &Path, output_dir: &Path) -> Result<()> {
-    if output_dir.exists() {
-        if !output_dir.is_dir() {
-            bail!("Output {:?} exists and is not a folder.", output_dir);
-        }
-        if fs::read_dir(output_dir)?.next().is_some() {
-            bail!("Output folder {:?} is not empty.", output_dir);
-        }
+/// The folder a staged update is built in before it is renamed to `output_dir`.
+pub fn partial_dir_for(output_dir: &Path) -> Result<PathBuf> {
+    let mut name = output_dir
+        .file_name()
+        .ok_or_else(|| anyhow!("Output {:?} has no folder name.", output_dir))?
+        .to_os_string();
+    name.push(".");
+    name.push(PARTIAL_EXTENSION);
+    Ok(output_dir.with_file_name(name))
+}
+
+fn check_output_dir(old_dir: &Path, output_dir: &Path, partial_dir: &Path) -> Result<()> {
+    if fs::symlink_metadata(output_dir).is_ok() {
+        bail!("Output {:?} already exists.", output_dir);
     }
     let old = fs::canonicalize(old_dir)?;
-    let out = canonicalize_existing_prefix(output_dir)?;
-    if out.starts_with(&old) || old.starts_with(&out) {
-        bail!("Output folder {:?} overlaps the old app folder {:?}.", output_dir, old_dir);
+    for path in [output_dir, partial_dir] {
+        let out = canonicalize_existing_prefix(path)?;
+        if out.starts_with(&old) || old.starts_with(&out) {
+            bail!("Output folder {:?} overlaps the old app folder {:?}.", path, old_dir);
+        }
     }
     Ok(())
 }
 
-/// Canonicalizes the deepest existing ancestor of a path that may not exist yet, then appends the rest.
-fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf> {
-    let absolute = if path.is_absolute() {
+/// Removes what an interrupted stage left at `partial_dir`.
+fn remove_leftover(partial_dir: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(partial_dir) else {
+        return Ok(());
+    };
+    info!("Removing the unfinished staging folder {:?}", partial_dir);
+    if meta.is_dir() {
+        remove_dir_all::remove_dir_all(partial_dir)
+    } else {
+        fs::remove_file(partial_dir)
+    }
+    .with_context(|| format!("Failed to remove {:?}", partial_dir))
+}
+
+fn check_free_space(partial_dir: &Path, plan: &Plan) -> Result<()> {
+    let files: u64 = plan.jobs.iter().map(|j| j.entry.size).sum();
+    let required = files + files / FREE_SPACE_MARGIN_DIVISOR + FREE_SPACE_MARGIN;
+    let volume = existing_ancestor(partial_dir)?;
+    match shared::available_space(&volume) {
+        Some(free) if free < required => bail!(
+            "There is not enough free disk space to stage the update in {:?}: it needs {}, {} is free.",
+            volume,
+            pretty_bytes(required, None),
+            pretty_bytes(free, None)
+        ),
+        Some(free) => info!(
+            "Staging needs {} and {} is free in {:?}.",
+            pretty_bytes(required, None),
+            pretty_bytes(free, None),
+            volume
+        ),
+        None => warn!("Unable to read the free disk space in {:?}, staging without checking it.", volume),
+    }
+    Ok(())
+}
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    Ok(if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
-    };
+    })
+}
+
+fn existing_ancestor(path: &Path) -> Result<PathBuf> {
+    let absolute = absolute(path)?;
     let mut existing = absolute.as_path();
-    let mut rest = Vec::new();
     while !existing.exists() {
-        rest.push(
-            existing
-                .file_name()
-                .ok_or_else(|| anyhow!("{:?} has no existing ancestor", path))?
-                .to_owned(),
-        );
         existing = existing.parent().ok_or_else(|| anyhow!("{:?} has no existing ancestor", path))?;
     }
-    let mut out = fs::canonicalize(existing)?;
-    for part in rest.into_iter().rev() {
-        out.push(part);
-    }
-    Ok(out)
+    Ok(existing.to_path_buf())
+}
+
+/// Canonicalizes the deepest existing ancestor of a path that may not exist yet, then appends the rest.
+fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf> {
+    let absolute = absolute(path)?;
+    let existing = existing_ancestor(&absolute)?;
+    let rest = absolute.strip_prefix(&existing)?;
+    Ok(fs::canonicalize(&existing)?.join(rest))
 }
 
 fn join_relative(root: &Path, relative: &str) -> PathBuf {
@@ -138,10 +203,14 @@ fn join_relative(root: &Path, relative: &str) -> PathBuf {
     path
 }
 
-/// Files an installed app folder does not hold even though the package lists them: the updater lives at the
-/// install root as Update.exe, and launcher stubs are written to the install root without their suffix.
-fn is_not_installed(path: &str) -> bool {
-    path == "Squirrel.exe" || path.ends_with("_ExecutionStub.exe")
+/// The name a package file takes at the install root: the updater, and launcher stubs without their suffix. An
+/// installed app folder holds neither.
+fn root_name(path: &str) -> Option<String> {
+    if path == UPDATER_FILE_NAME {
+        return Some(UPDATER_FILE_NAME.to_string());
+    }
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name.ends_with(STUB_SUFFIX).then(|| file_name.replace(STUB_SUFFIX, ".exe"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -196,7 +265,7 @@ impl Delta {
             if kind == CarriedKind::Whole && entry.size() != listed.size {
                 bail!("entry '{name}' is {} bytes, its manifest says {}", entry.size(), listed.size);
             }
-            if kind == CarriedKind::Patch && (relative == "Squirrel.exe" || relative == "sq.version") {
+            if kind == CarriedKind::Patch && (relative == VERSION_FILE_NAME || root_name(relative).is_some()) {
                 bail!("patches '{relative}', which is only ever carried whole");
             }
             if carried.insert(relative.to_string(), Carried { kind, index }).is_some() {
@@ -240,9 +309,19 @@ impl Source {
     }
 }
 
+/// Where a staged file is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Destination {
+    /// The new app folder, at the file's manifest path.
+    App,
+    /// The install root, under this name.
+    Root(String),
+}
+
 struct Job<'a> {
     entry: &'a FileEntry,
     source: Source,
+    destination: Destination,
     /// Bytes of base and output a patch chain holds in memory at its peak.
     patch_memory: u64,
 }
@@ -327,31 +406,53 @@ impl Chain {
 
         let mut jobs = Vec::with_capacity(final_manifest.entries().len());
         let mut skipped = Vec::new();
+        let mut root_names: HashMap<String, &str> = HashMap::new();
         for entry in final_manifest.entries() {
             let source = self.resolve(&entry.path, self.deltas.len())?;
-            if let Source::Old = source {
-                let old_path = join_relative(&self.old_dir, &entry.path);
-                match fs::metadata(&old_path) {
-                    Ok(meta) if meta.is_file() => {
-                        if meta.len() != entry.size {
-                            bail!(
-                                "Installed file '{}' is {} bytes, the new version expects it unchanged at {} bytes.",
-                                entry.path,
-                                meta.len(),
-                                entry.size
-                            );
-                        }
-                    }
-                    _ if is_not_installed(&entry.path) => {
-                        info!("Skipping '{}': unchanged, and an installed app folder does not hold it.", entry.path);
+            let destination = match root_name(&entry.path) {
+                Some(name) => {
+                    if let Source::Old = source {
+                        info!("Skipping '{}': unchanged, and it lives at the install root.", entry.path);
                         skipped.push(entry.path.clone());
                         continue;
                     }
-                    _ => bail!("Installed file '{}' is missing, and no delta carries it.", entry.path),
+                    if let Some(other) = root_names.insert(name.to_lowercase(), &entry.path) {
+                        bail!(
+                            "The new version's '{}' and '{}' both go to the install root as '{}'.",
+                            other,
+                            entry.path,
+                            name
+                        );
+                    }
+                    Destination::Root(name)
                 }
-            }
+                None => {
+                    if let Source::Old = source {
+                        let old_path = join_relative(&self.old_dir, &entry.path);
+                        match fs::metadata(&old_path) {
+                            Ok(meta) if meta.is_file() => {
+                                if meta.len() != entry.size {
+                                    bail!(
+                                        "Installed file '{}' is {} bytes, the new version expects it unchanged at {} bytes.",
+                                        entry.path,
+                                        meta.len(),
+                                        entry.size
+                                    );
+                                }
+                            }
+                            _ => bail!("Installed file '{}' is missing, and no delta carries it.", entry.path),
+                        }
+                    }
+                    Destination::App
+                }
+            };
             let patch_memory = self.patch_memory(&entry.path, &source)?;
-            jobs.push(Job { entry, source, patch_memory });
+            jobs.push(Job {
+                entry,
+                source,
+                destination,
+                patch_memory,
+            });
         }
 
         jobs.sort_by_key(|j| std::cmp::Reverse(j.entry.size));
@@ -553,15 +654,23 @@ struct Counters {
 
 struct Executor<'a> {
     chain: &'a Chain,
-    output_dir: &'a Path,
+    app_dir: PathBuf,
+    root_dir: PathBuf,
     temp_dir: PathBuf,
     budget: MemoryBudget,
     counters: Counters,
 }
 
-fn execute(chain: &Chain, plan: &Plan, output_dir: &Path) -> Result<StageSummary> {
-    let final_manifest = chain.final_manifest();
-    let temp_dir = output_dir.join(unused_top_level_name(final_manifest, ".sqstage"));
+fn execute(chain: &Chain, plan: &Plan, staging_dir: &Path) -> Result<StageSummary> {
+    let app_dir = staging_dir.join(STAGED_APP_DIR);
+    let root_dir = staging_dir.join(STAGED_ROOT_DIR);
+    let temp_dir = staging_dir.join(TEMP_DIR);
+
+    fs::create_dir(&app_dir)?;
+    let to_root = plan.jobs.iter().filter(|j| j.destination != Destination::App).count();
+    if to_root > 0 {
+        fs::create_dir(&root_dir)?;
+    }
     let needs_temp = plan.jobs.iter().any(|j| j.source.patch_depth() > 1);
     if needs_temp {
         fs::create_dir(&temp_dir)?;
@@ -569,17 +678,20 @@ fn execute(chain: &Chain, plan: &Plan, output_dir: &Path) -> Result<StageSummary
 
     let mut folders = BTreeSet::new();
     for job in &plan.jobs {
-        if let Some((parent, _)) = job.entry.path.rsplit_once('/') {
-            folders.insert(parent);
+        if job.destination == Destination::App {
+            if let Some((parent, _)) = job.entry.path.rsplit_once('/') {
+                folders.insert(parent);
+            }
         }
     }
     for folder in folders {
-        fs::create_dir_all(join_relative(output_dir, folder))?;
+        fs::create_dir_all(join_relative(&app_dir, folder))?;
     }
 
     let executor = Executor {
         chain,
-        output_dir,
+        app_dir,
+        root_dir,
         temp_dir,
         budget: MemoryBudget::new(PATCH_MEMORY_BUDGET),
         counters: Counters::default(),
@@ -589,8 +701,9 @@ fn execute(chain: &Chain, plan: &Plan, output_dir: &Path) -> Result<StageSummary
     if needs_temp {
         fs::remove_dir_all(&executor.temp_dir)?;
     }
-    fs::write(output_dir.join(MANIFEST_FILE_NAME), &chain.deltas.last().unwrap().manifest_bytes)?;
-    check_output_tree(output_dir, plan)?;
+    fs::write(executor.app_dir.join(MANIFEST_FILE_NAME), &chain.deltas.last().unwrap().manifest_bytes)?;
+    check_output_tree(staging_dir, plan)?;
+    check_version_manifest(&executor.app_dir)?;
 
     let c = &executor.counters;
     Ok(StageSummary {
@@ -598,34 +711,31 @@ fn execute(chain: &Chain, plan: &Plan, output_dir: &Path) -> Result<StageSummary
         copied: c.copied.load(Ordering::Relaxed),
         extracted: c.extracted.load(Ordering::Relaxed),
         patched: c.patched.load(Ordering::Relaxed),
+        to_root,
         skipped: plan.skipped.clone(),
         bytes_written: c.bytes.load(Ordering::Relaxed),
         elapsed: Duration::ZERO,
     })
 }
 
-fn unused_top_level_name(manifest: &FileManifest, stem: &str) -> String {
-    let used: HashSet<&str> = manifest.entries().iter().map(|e| e.path.split('/').next().unwrap()).collect();
-    let mut name = stem.to_string();
-    let mut n = 0;
-    while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) || name.eq_ignore_ascii_case(MANIFEST_FILE_NAME) {
-        n += 1;
-        name = format!("{stem}{n}");
-    }
-    name
-}
-
-/// The output must hold exactly the planned files plus the manifest.
-fn check_output_tree(output_dir: &Path, plan: &Plan) -> Result<()> {
-    let mut expected: HashSet<String> = plan.jobs.iter().map(|j| j.entry.path.clone()).collect();
-    expected.insert(MANIFEST_FILE_NAME.to_string());
+/// The staging folder must hold exactly the planned files plus the manifest.
+fn check_output_tree(staging_dir: &Path, plan: &Plan) -> Result<()> {
+    let mut expected: HashSet<String> = plan
+        .jobs
+        .iter()
+        .map(|j| match &j.destination {
+            Destination::App => format!("{}/{}", STAGED_APP_DIR, j.entry.path),
+            Destination::Root(name) => format!("{}/{}", STAGED_ROOT_DIR, name),
+        })
+        .collect();
+    expected.insert(format!("{}/{}", STAGED_APP_DIR, MANIFEST_FILE_NAME));
     let mut found = 0usize;
-    for entry in WalkDir::new(output_dir).min_depth(1).follow_links(false) {
+    for entry in WalkDir::new(staging_dir).min_depth(1).follow_links(false) {
         let entry = entry?;
         if entry.file_type().is_dir() {
             continue;
         }
-        let relative = entry.path().strip_prefix(output_dir)?;
+        let relative = entry.path().strip_prefix(staging_dir)?;
         let relative = relative
             .components()
             .map(|c| c.as_os_str().to_string_lossy())
@@ -642,11 +752,27 @@ fn check_output_tree(output_dir: &Path, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// Applying a staged update reads the new version from `app/pkg.version`, so it must be there and parse.
+fn check_version_manifest(app_dir: &Path) -> Result<()> {
+    let path = app_dir.join(VERSION_FILE_NAME);
+    let text = fs::read_to_string(&path).with_context(|| format!("The new version has no readable {}", VERSION_FILE_NAME))?;
+    let manifest =
+        velopack::bundle::read_manifest_from_string(&text).with_context(|| format!("The new version's {} does not parse", VERSION_FILE_NAME))?;
+    info!("Staged {} {}.", manifest.id, manifest.version);
+    Ok(())
+}
+
 impl Executor<'_> {
+    fn destination_path(&self, job: &Job) -> PathBuf {
+        match &job.destination {
+            Destination::App => join_relative(&self.app_dir, &job.entry.path),
+            Destination::Root(name) => self.root_dir.join(name),
+        }
+    }
+
     fn run(&self, job: &Job) -> Result<()> {
         let path = &job.entry.path;
-        let out_path = join_relative(self.output_dir, path);
-        let mut out = OutputFile::create(&out_path)?;
+        let mut out = OutputFile::create(&self.destination_path(job))?;
         match &job.source {
             Source::Old => {
                 self.copy_unchanged(path, &mut out)
@@ -750,6 +876,11 @@ pub fn patch_window_log_max(base_size: u64, output_size: u64) -> u32 {
     } else {
         30
     };
-    let needed = super::patch::fio_highbit64(base_size.max(output_size)) + 1;
+    let needed = highbit(base_size.max(output_size)) + 1;
     needed.clamp(DEFAULT_LIMIT, limit)
+}
+
+/// Index of the highest set bit, 0 for 0 and 1.
+fn highbit(v: u64) -> u32 {
+    63u32.saturating_sub(v.max(1).leading_zeros())
 }

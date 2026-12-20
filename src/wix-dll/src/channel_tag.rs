@@ -67,7 +67,7 @@ pub fn apply_msi_channel_override(msi_path: &Path, install_folder: &Path) -> Res
 mod tests {
     use super::*;
     use std::fs;
-    use velopack::windows_channel_tag::test_support::{valid_tag, write_install_fixture, SQ_VERSION_FIXTURE};
+    use velopack::windows_channel_tag::test_support::{valid_tag, write_install_fixture, VERSION_MANIFEST_FIXTURE};
 
     /// Emulates a PKCS#7 SignedData blob: DER-ish junk surrounding the tag certificate bytes.
     fn fake_signature(tag: Option<&[u8]>) -> Vec<u8> {
@@ -141,7 +141,7 @@ mod tests {
         let patched = fs::read_to_string(&manifest).unwrap();
         assert_eq!(
             patched,
-            SQ_VERSION_FIXTURE.replace("<channel>win</channel>", "<channel>staging</channel>")
+            VERSION_MANIFEST_FIXTURE.replace("<channel>win</channel>", "<channel>staging</channel>")
         );
     }
 
@@ -154,7 +154,7 @@ mod tests {
         let manifest = write_install_fixture(&install);
 
         assert_eq!(apply_msi_channel_override(&msi, &install).unwrap(), None);
-        assert_eq!(fs::read_to_string(&manifest).unwrap(), SQ_VERSION_FIXTURE);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), VERSION_MANIFEST_FIXTURE);
     }
 
     #[test]
@@ -166,7 +166,7 @@ mod tests {
         let manifest = write_install_fixture(&install);
 
         assert_eq!(apply_msi_channel_override(&msi, &install).unwrap(), None);
-        assert_eq!(fs::read_to_string(&manifest).unwrap(), SQ_VERSION_FIXTURE);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), VERSION_MANIFEST_FIXTURE);
     }
 
     #[test]

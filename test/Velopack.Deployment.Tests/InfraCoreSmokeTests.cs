@@ -71,7 +71,7 @@ public class InfraCoreSmokeTests
 
         var spec = fixture.CreateInstalledLayout(out var rootDir);
         try {
-            Assert.True(File.Exists(spec.ManifestPath), "sq.version was not extracted");
+            Assert.True(File.Exists(spec.ManifestPath), "pkg.version was not extracted");
             Assert.True(File.Exists(spec.UpdateExePath), "dummy update exe was not created");
             Assert.True(Directory.Exists(spec.PackagesDir), "packages dir was not created");
             Assert.True(Directory.Exists(spec.CurrentBinaryDir), "current dir was not created");

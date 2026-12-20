@@ -18,7 +18,7 @@ namespace Velopack.Locators
         /// </summary>
         string? RootAppDir { get; }
 
-        /// <summary> The directory in which nupkg files are stored for this application. </summary>
+        /// <summary> The directory in which downloaded updates are stored for this application. </summary>
         string? PackagesDir { get; }
 
         /// <summary> The directory in which versioned application files are stored. </summary>
@@ -66,12 +66,13 @@ namespace Velopack.Locators
         void AddLogger(IVelopackLogger logger);
         
         /// <summary>
-        /// Finds .nupkg files in the PackagesDir and returns a list of ReleaseEntryName objects.
+        /// Lists the downloaded updates in <see cref="PackagesDir"/>: package (.nupkg) files and staged update folders.
         /// </summary>
         List<VelopackAsset> GetLocalPackages();
 
         /// <summary>
-        /// Finds latest .nupkg file in the PackagesDir or null if not found.
+        /// The newest full update downloaded to <see cref="PackagesDir"/>, as a package or a staged update folder,
+        /// or null if there is none.
         /// </summary>
         VelopackAsset? GetLatestLocalFullPackage();
 

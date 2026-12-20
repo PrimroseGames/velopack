@@ -7,20 +7,28 @@ use sha2::{Digest, Sha256};
 use crate::Error;
 
 /// Name of the file manifest inside `lib/app/`, and inside an installed app folder.
-pub const MANIFEST_FILE_NAME: &str = "sq.manifest";
+pub const MANIFEST_FILE_NAME: &str = "pkg.manifest";
 /// Name of the delta header inside a delta package's `lib/app/`.
-pub const DELTA_FILE_NAME: &str = "sq.delta";
+pub const DELTA_FILE_NAME: &str = "pkg.delta";
 /// Zip entry name of the file manifest.
-pub const MANIFEST_ENTRY_NAME: &str = "lib/app/sq.manifest";
+pub const MANIFEST_ENTRY_NAME: &str = "lib/app/pkg.manifest";
 /// Zip entry name of the delta header.
-pub const DELTA_ENTRY_NAME: &str = "lib/app/sq.delta";
+pub const DELTA_ENTRY_NAME: &str = "lib/app/pkg.delta";
+/// Name of the version manifest (the package's nuspec) inside `lib/app/`, and inside an installed app folder.
+pub const VERSION_FILE_NAME: &str = "pkg.version";
+/// Zip entry name of the version manifest.
+pub const VERSION_ENTRY_NAME: &str = "lib/app/pkg.version";
+/// Name of the Windows updater inside `lib/app/`.
+pub const UPDATER_FILE_NAME: &str = "Update.exe";
+/// Zip entry name of the Windows updater.
+pub const UPDATER_ENTRY_NAME: &str = "lib/app/Update.exe";
 /// Prefix of the app files in a package.
 pub const APP_ENTRY_PREFIX: &str = "lib/app/";
 /// Prefix of the patches in a delta package.
 pub const PATCH_ENTRY_PREFIX: &str = "patch/";
 
-const MANIFEST_HEADER: &str = "sqmanifest 1";
-const DELTA_HEADER: &str = "sqdelta 1";
+const MANIFEST_HEADER: &str = "pkgmanifest 1";
+const DELTA_HEADER: &str = "pkgdelta 1";
 
 /// A SHA-256 digest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,13 +104,13 @@ impl FileManifest {
     /// Parses `sq.manifest`, rejecting anything outside the format: a bad header, hash or size, unsorted or
     /// duplicate paths, unsafe paths, a path that is also another path's directory, or a missing final newline.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        let text = std::str::from_utf8(bytes).map_err(|_| invalid("sq.manifest is not UTF-8"))?;
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid("pkg.manifest is not UTF-8"))?;
         let body = text
             .strip_suffix('\n')
-            .ok_or_else(|| invalid("sq.manifest does not end with a newline"))?;
+            .ok_or_else(|| invalid("pkg.manifest does not end with a newline"))?;
         let mut lines = body.split('\n');
         if lines.next() != Some(MANIFEST_HEADER) {
-            return Err(invalid("sq.manifest does not start with 'sqmanifest 1'"));
+            return Err(invalid("pkg.manifest does not start with 'pkgmanifest 1'"));
         }
 
         let mut entries: Vec<FileEntry> = Vec::new();
@@ -111,22 +119,22 @@ impl FileManifest {
             let mut fields = line.splitn(3, '\t');
             let (hash, size, path) = match (fields.next(), fields.next(), fields.next()) {
                 (Some(h), Some(s), Some(p)) => (h, s, p),
-                _ => return Err(invalid(format!("sq.manifest line {line_no} does not have three fields"))),
+                _ => return Err(invalid(format!("pkg.manifest line {line_no} does not have three fields"))),
             };
-            let sha256 = Sha256Hash::parse_hex(hash).ok_or_else(|| invalid(format!("sq.manifest line {line_no} has a bad SHA-256 '{hash}'")))?;
+            let sha256 = Sha256Hash::parse_hex(hash).ok_or_else(|| invalid(format!("pkg.manifest line {line_no} has a bad SHA-256 '{hash}'")))?;
             if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) || (size.len() > 1 && size.starts_with('0')) {
-                return Err(invalid(format!("sq.manifest line {line_no} has a bad size '{size}'")));
+                return Err(invalid(format!("pkg.manifest line {line_no} has a bad size '{size}'")));
             }
             let size: u64 = size
                 .parse()
-                .map_err(|_| invalid(format!("sq.manifest line {line_no} has a bad size '{size}'")))?;
-            validate_relative_path(path).map_err(|e| invalid(format!("sq.manifest line {line_no}: {e}")))?;
+                .map_err(|_| invalid(format!("pkg.manifest line {line_no} has a bad size '{size}'")))?;
+            validate_relative_path(path).map_err(|e| invalid(format!("pkg.manifest line {line_no}: {e}")))?;
             if path == MANIFEST_FILE_NAME || path == DELTA_FILE_NAME {
-                return Err(invalid(format!("sq.manifest lists '{path}'")));
+                return Err(invalid(format!("pkg.manifest lists '{path}'")));
             }
             if let Some(prev) = entries.last() {
                 if prev.path.as_bytes() >= path.as_bytes() {
-                    return Err(invalid(format!("sq.manifest is not sorted or has a duplicate at '{path}'")));
+                    return Err(invalid(format!("pkg.manifest is not sorted or has a duplicate at '{path}'")));
                 }
             }
             entries.push(FileEntry {
@@ -148,7 +156,7 @@ impl FileManifest {
                 prefix = &prefix[..slash];
                 if self.get(prefix).is_some() {
                     return Err(invalid(format!(
-                        "sq.manifest lists '{prefix}' as a file and as the folder of '{}'",
+                        "pkg.manifest lists '{prefix}' as a file and as the folder of '{}'",
                         entry.path
                     )));
                 }
@@ -186,19 +194,19 @@ pub struct DeltaHeader {
 impl DeltaHeader {
     /// Parses `sq.delta`: `sqdelta 1`, then `base\t<sha256>`, with or without a final newline.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        let text = std::str::from_utf8(bytes).map_err(|_| invalid("sq.delta is not UTF-8"))?;
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid("pkg.delta is not UTF-8"))?;
         let body = text.strip_suffix('\n').unwrap_or(text);
         let mut lines = body.split('\n');
         if lines.next() != Some(DELTA_HEADER) {
-            return Err(invalid("sq.delta does not start with 'sqdelta 1'"));
+            return Err(invalid("pkg.delta does not start with 'pkgdelta 1'"));
         }
         let base = lines
             .next()
             .and_then(|l| l.strip_prefix("base\t"))
-            .ok_or_else(|| invalid("sq.delta has no 'base' line"))?;
-        let base_manifest_sha256 = Sha256Hash::parse_hex(base).ok_or_else(|| invalid(format!("sq.delta has a bad base SHA-256 '{base}'")))?;
+            .ok_or_else(|| invalid("pkg.delta has no 'base' line"))?;
+        let base_manifest_sha256 = Sha256Hash::parse_hex(base).ok_or_else(|| invalid(format!("pkg.delta has a bad base SHA-256 '{base}'")))?;
         if lines.next().is_some() {
-            return Err(invalid("sq.delta has more than two lines"));
+            return Err(invalid("pkg.delta has more than two lines"));
         }
         Ok(Self { base_manifest_sha256 })
     }
@@ -239,7 +247,7 @@ mod tests {
     const H2: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     fn manifest(lines: &[&str]) -> Vec<u8> {
-        let mut text = String::from("sqmanifest 1\n");
+        let mut text = String::from("pkgmanifest 1\n");
         for l in lines {
             text.push_str(l);
             text.push('\n');
@@ -250,32 +258,32 @@ mod tests {
     #[test]
     fn parses_sorted_manifest() {
         let bytes = manifest(&[
-            &format!("{H1}\t5\tSquirrel.exe"),
+            &format!("{H1}\t5\tUpdate.exe"),
             &format!("{H2}\t0\ta/b.txt"),
-            &format!("{H1}\t12\tsq.version"),
+            &format!("{H1}\t12\tpkg.version"),
         ]);
         let m = FileManifest::parse(&bytes).unwrap();
         assert_eq!(m.entries().len(), 3);
         assert_eq!(m.get("a/b.txt").unwrap().size, 0);
         assert_eq!(m.get("a/b.txt").unwrap().sha256.to_string(), H2);
-        assert_eq!(m.get("sq.version").unwrap().size, 12);
+        assert_eq!(m.get("pkg.version").unwrap().size, 12);
         assert!(m.get("missing").is_none());
         assert_eq!(m.total_size(), 17);
     }
 
     #[test]
     fn parses_empty_manifest() {
-        assert!(FileManifest::parse(b"sqmanifest 1\n").unwrap().entries().is_empty());
+        assert!(FileManifest::parse(b"pkgmanifest 1\n").unwrap().entries().is_empty());
     }
 
     #[test]
     fn rejects_bad_headers_and_line_ends() {
-        assert!(FileManifest::parse(b"sqmanifest 2\n").is_err());
-        assert!(FileManifest::parse(b"\xEF\xBB\xBFsqmanifest 1\n").is_err());
-        assert!(FileManifest::parse(b"sqmanifest 1").is_err());
-        assert!(FileManifest::parse(b"sqmanifest 1\r\n").is_err());
-        assert!(FileManifest::parse(format!("sqmanifest 1\n{H1}\t1\ta\r\n").as_bytes()).is_err());
-        assert!(FileManifest::parse(format!("sqmanifest 1\n{H1}\t1\ta\n\n").as_bytes()).is_err());
+        assert!(FileManifest::parse(b"pkgmanifest 2\n").is_err());
+        assert!(FileManifest::parse(b"\xEF\xBB\xBFpkgmanifest 1\n").is_err());
+        assert!(FileManifest::parse(b"pkgmanifest 1").is_err());
+        assert!(FileManifest::parse(b"pkgmanifest 1\r\n").is_err());
+        assert!(FileManifest::parse(format!("pkgmanifest 1\n{H1}\t1\ta\r\n").as_bytes()).is_err());
+        assert!(FileManifest::parse(format!("pkgmanifest 1\n{H1}\t1\ta\n\n").as_bytes()).is_err());
     }
 
     #[test]
@@ -329,8 +337,8 @@ mod tests {
             "file.txt:stream",
             "a\0b",
             "a\nb",
-            "sq.manifest",
-            "sq.delta",
+            "pkg.manifest",
+            "pkg.delta",
         ] {
             let line = format!("{H1}\t1\t{path}");
             assert!(FileManifest::parse(&manifest(&[&line])).is_err(), "{path:?}");
@@ -339,14 +347,14 @@ mod tests {
 
     #[test]
     fn parses_delta_header() {
-        let h = DeltaHeader::parse(format!("sqdelta 1\nbase\t{H2}\n").as_bytes()).unwrap();
+        let h = DeltaHeader::parse(format!("pkgdelta 1\nbase\t{H2}\n").as_bytes()).unwrap();
         assert_eq!(h.base_manifest_sha256.to_string(), H2);
-        assert!(DeltaHeader::parse(format!("sqdelta 1\nbase\t{H2}").as_bytes()).is_ok());
-        assert!(DeltaHeader::parse(format!("sqdelta 2\nbase\t{H2}\n").as_bytes()).is_err());
-        assert!(DeltaHeader::parse(format!("sqdelta 1\nbase {H2}\n").as_bytes()).is_err());
-        assert!(DeltaHeader::parse(format!("sqdelta 1\nbase\t{}\n", H2.to_uppercase()).as_bytes()).is_err());
-        assert!(DeltaHeader::parse(format!("sqdelta 1\nbase\t{H2}\nextra\n").as_bytes()).is_err());
-        assert!(DeltaHeader::parse(b"sqdelta 1\n").is_err());
+        assert!(DeltaHeader::parse(format!("pkgdelta 1\nbase\t{H2}").as_bytes()).is_ok());
+        assert!(DeltaHeader::parse(format!("pkgdelta 2\nbase\t{H2}\n").as_bytes()).is_err());
+        assert!(DeltaHeader::parse(format!("pkgdelta 1\nbase {H2}\n").as_bytes()).is_err());
+        assert!(DeltaHeader::parse(format!("pkgdelta 1\nbase\t{}\n", H2.to_uppercase()).as_bytes()).is_err());
+        assert!(DeltaHeader::parse(format!("pkgdelta 1\nbase\t{H2}\nextra\n").as_bytes()).is_err());
+        assert!(DeltaHeader::parse(b"pkgdelta 1\n").is_err());
     }
 
     #[test]

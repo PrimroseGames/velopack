@@ -8,29 +8,29 @@ namespace Velopack.Util
 {
     internal static class CoreUtil
     {
-        public const string SpecVersionFileName = "sq.version";
+        public const string SpecVersionFileName = "pkg.version";
+
+        /// <summary>Per-file hash manifest every full package installs next to the app.</summary>
+        public const string FileManifestFileName = "pkg.manifest";
+
+        /// <summary>Suffix of a staged update folder in the packages dir.</summary>
+        public const string StagedUpdateExtension = ".staged";
+
+        /// <summary>Holds the new app folder inside a staged update.</summary>
+        public const string StagedAppDirName = "app";
+
+        /// <summary>Holds files for the install root inside a staged update.</summary>
+        public const string StagedRootDirName = "root";
+
+        /// <summary>Name of the Windows updater inside lib/app/ of a package.</summary>
+        public const string UpdaterFileName = "Update.exe";
+
+        /// <summary>Zip entry name of the Windows updater in a package.</summary>
+        public const string UpdaterEntryName = "lib/app/" + UpdaterFileName;
 
         public static string GetVeloReleaseIndexName(string channel)
         {
             return $"releases.{channel ?? VelopackRuntimeInfo.SystemOs.GetOsShortName()}.json";
-        }
-
-        public static string GetReleasesFileName(string? channel)
-        {
-            if (channel == null) {
-                // default RELEASES file name for each platform.
-                if (VelopackRuntimeInfo.IsOSX) return "RELEASES-osx";
-                if (VelopackRuntimeInfo.IsLinux) return "RELEASES-linux";
-                return "RELEASES";
-            } else {
-                // if the channel is an empty string or "win", we use the default RELEASES file name.
-                if (String.IsNullOrWhiteSpace(channel) || channel.ToLower() == "win") {
-                    return "RELEASES";
-                }
-
-                // all other cases the RELEASES file includes the channel name.
-                return $"RELEASES-{channel.ToLower()}";
-            }
         }
 
         public static string GetAppUserModelId(string packageId)

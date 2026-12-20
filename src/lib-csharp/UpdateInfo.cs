@@ -18,14 +18,13 @@
         public bool IsDowngrade { get; }
 
         /// <summary>
-        /// The base release that we are to apply delta updates from. If null, we can try doing a delta update from
-        /// the currently installed version.
+        /// The installed release that <see cref="DeltasToTarget"/> apply on top of, or null when there are no deltas.
         /// </summary>
         public VelopackAsset? BaseRelease { get; }
 
         /// <summary>
-        /// The list of delta versions between the current version and <see cref="TargetFullRelease"/>.
-        /// These will be applied in order.
+        /// The delta updates from the installed version to <see cref="TargetFullRelease"/>, oldest first.
+        /// Only used on Windows; elsewhere this is empty and the full release is downloaded.
         /// </summary>
         public VelopackAsset[] DeltasToTarget { get; } = new VelopackAsset[0];
 

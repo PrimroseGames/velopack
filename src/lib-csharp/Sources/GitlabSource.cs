@@ -124,7 +124,7 @@ namespace Velopack.Sources
         }
 
         /// <summary>
-        /// Given a <see cref="GitlabRelease"/> and an asset filename (eg. 'RELEASES') this 
+        /// Given a <see cref="GitlabRelease"/> and an asset filename (eg. 'releases.win.json') this
         /// function will return either <see cref="GitlabReleaseLink.DirectAssetUrl"/> or
         /// <see cref="GitlabReleaseLink.Url"/>, depending whether an access token is available
         /// or not. Throws if the specified release has no matching assets.

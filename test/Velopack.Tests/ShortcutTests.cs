@@ -1,4 +1,5 @@
 ﻿#pragma warning disable CS0618 // Type or member is obsolete
+using System.IO.Compression;
 using System.Runtime.Versioning;
 using Velopack.Core;
 using Velopack.Locators;
@@ -27,7 +28,9 @@ public class ShortcutTests
         var packages = Directory.CreateDirectory(Path.Combine(rootDir, "packages"));
         var current = Directory.CreateDirectory(Path.Combine(rootDir, "current"));
 
-        PathHelper.CopyFixtureTo("AvaloniaCrossPlat-1.0.15-win-full.nupkg", packages.FullName);
+        using (var zip = ZipFile.OpenRead(PathHelper.GetFixture("AvaloniaCrossPlat-1.0.15-win-full.nupkg"))) {
+            zip.Entries.Single(e => e.FullName.EndsWith(".nuspec")).ExtractToFile(Path.Combine(current.FullName, "pkg.version"));
+        }
         PathHelper.CopyFixtureTo(exeName, current.FullName);
 
         var locator = new TestVelopackLocator(

@@ -71,7 +71,6 @@ namespace Velopack.Locators
             // directory which is NOT containing a sq.version, in which case we need to infer a lot of info.
 
             string myDirPath = Path.GetDirectoryName(ourPath)!;
-            var myDirName = Path.GetFileName(myDirPath);
             var possibleUpdateExe = Path.GetFullPath(Path.Combine(myDirPath, "..", "Update.exe"));
             var ixCurrent = ourPath.LastIndexOf("\\current\\", StringComparison.OrdinalIgnoreCase);
 
@@ -93,15 +92,6 @@ namespace Velopack.Locators
                     AppUserModelId = !string.IsNullOrEmpty(manifest.ShortcutAumid)
                         ? manifest.ShortcutAumid
                         : CoreUtil.GetAppUserModelId(manifest.Id!);
-                } else if (PathUtil.PathPartStartsWith(myDirName, "app-") && SemanticVersion.TryParse(myDirName.Substring(4), out var version)) {
-                    // this is a legacy case, where we're running in an 'root/app-*/' directory, and there is no manifest.
-                    initLog.Warn(
-                        "Update.exe in parent dir, Legacy app-* directory detected, sq.version not found. Using directory name for AppId and Version.");
-                    AppId = Path.GetFileName(Path.GetDirectoryName(possibleUpdateExe));
-                    CurrentlyInstalledVersion = version;
-                    RootAppDir = rootDir;
-                    UpdateExePath = possibleUpdateExe;
-                    AppContentDir = myDirPath;
                 } else {
                     initLog.Error("Update.exe in parent dir, but unable to locate a valid manifest file at: " + manifestFile);
                 }

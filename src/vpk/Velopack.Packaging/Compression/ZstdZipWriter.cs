@@ -407,18 +407,18 @@ internal sealed class ZstdZipWriter
 
     private CentralRecord WriteManifest(FileStream output)
     {
-        var files = new List<SqManifestEntry>();
+        var files = new List<FileManifestEntry>();
         foreach (var job in _jobs) {
             if (!job.InManifest) continue;
             var hash = job.Sha256 ?? throw new InvalidOperationException($"No hash was taken for '{job.Entry.Name}'.");
-            files.Add(new SqManifestEntry(job.Entry.Name.Substring("lib/app/".Length), job.UncompressedSize, SqManifest.ToHex(hash)));
+            files.Add(new FileManifestEntry(job.Entry.Name.Substring("lib/app/".Length), job.UncompressedSize, FileManifest.ToHex(hash)));
         }
 
-        var manifest = SqManifest.Create(files);
-        var manifestJob = new Job(_jobs.Length, ZstdZipEntry.FromBytes(SqManifest.EntryName, manifest.Bytes));
+        var manifest = FileManifest.Create(files);
+        var manifestJob = new Job(_jobs.Length, ZstdZipEntry.FromBytes(FileManifest.EntryName, manifest.Bytes));
         using var state = new WorkerState(_options.Level);
         try {
-            CompressInMemory(manifestJob, state, manifest.Bytes, manifest.Bytes.Length, false, ZstdZip.RequiresDeflate(SqManifest.EntryName));
+            CompressInMemory(manifestJob, state, manifest.Bytes, manifest.Bytes.Length, false, ZstdZip.RequiresDeflate(FileManifest.EntryName));
             return WriteEntry(output, manifestJob);
         } finally {
             ReleaseJob(manifestJob);

@@ -98,7 +98,7 @@ public class TrustedSigningTests
 
         // the binaries we signed (not pre-signed dependencies) verify on every OS, are timestamped, and chain to the
         // Trusted Signing CA
-        var ourFiles = files.Where(x => Path.GetFileName(x) is "TestApp.exe" or "TestApp.dll" or "Velopack.dll" or "Squirrel.exe")
+        var ourFiles = files.Where(x => Path.GetFileName(x) is "TestApp.exe" or "TestApp.dll" or "Velopack.dll" or "Update.exe")
             .Concat(Directory.EnumerateFiles(releaseDir, "*-Setup.exe"))
             .ToList();
         Assert.Equal(5, ourFiles.Count);

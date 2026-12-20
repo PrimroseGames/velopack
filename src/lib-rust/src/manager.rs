@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::{fs, process::exit, sync::mpsc::Sender};
 
 use crate::{
-    bundle::Manifest,
     constants,
-    locator::{self, LocationContext, VelopackLocator, VelopackLocatorConfig},
+    locator::{self, LocalUpdate, LocalUpdateKind, LocationContext, VelopackLocator, VelopackLocatorConfig},
     misc,
     sources::{UpdateSource, VelopackFlowSource},
     Error,
@@ -76,7 +75,7 @@ define_struct_case_insensitive! {
 pub struct UpdateInfo {
     /// The available version that we are updating to.
     pub TargetFullRelease: VelopackAsset,
-    /// The base release that this update is based on. This is only available if the update is a delta update.
+    /// The installed release the deltas apply to. This is only available if the update is a delta update.
     pub BaseRelease: Option<VelopackAsset>,
     /// The list of delta updates that can be applied to the base version to get to the target version.
     pub DeltasToTarget: Vec<VelopackAsset>,
@@ -283,9 +282,9 @@ impl UpdateManager {
     /// VelopackAsset can be applied by calling apply_updates_and_restart or wait_exit_then_apply_updates.
     pub fn get_update_pending_restart(&self) -> Option<VelopackAsset> {
         let packages_dir = self.inner.locator.get_packages_dir();
-        if let Some((path, manifest)) = locator::find_latest_full_package(&packages_dir) {
-            if manifest.version > self.inner.locator.get_manifest_version() {
-                return Some(local_path_to_asset(&manifest, &path));
+        if let Some(update) = locator::find_latest_local_update(&packages_dir) {
+            if update.manifest.version > self.inner.locator.get_manifest_version() {
+                return Some(local_update_to_asset(&update));
             }
         }
         None
@@ -362,17 +361,12 @@ impl UpdateManager {
     }
 
     fn create_delta_update_strategy(&self, velopack_asset_feed: &[VelopackAsset], latest_remote: (&VelopackAsset, Version)) -> UpdateInfo {
-        let packages_dir = self.inner.locator.get_packages_dir();
-        let latest_local = locator::find_latest_full_package(&packages_dir);
-
-        if latest_local.is_none() {
-            info!("There is no local/base package available for this update, so delta updates will be disabled.");
+        if !self.can_stage_deltas() {
+            info!("Delta updates need Windows and an installed file manifest, so they will be disabled.");
             return UpdateInfo::new_full(latest_remote.0.clone(), false);
         }
 
-        let (latest_local_path, latest_local_manifest) = latest_local.unwrap();
-        let local_asset = local_path_to_asset(&latest_local_manifest, &latest_local_path);
-
+        let installed_version = self.inner.locator.get_manifest_version();
         let assets_and_versions: Vec<(&VelopackAsset, Version)> = velopack_asset_feed
             .iter()
             .filter_map(|asset| Version::parse(&asset.Version).ok().map(|ver| (asset, ver)))
@@ -393,7 +387,7 @@ impl UpdateManager {
         let mut remotes_greater_than_local = assets_and_versions
             .iter()
             .filter(|(asset, _version)| asset.Type.eq_ignore_ascii_case("Delta"))
-            .filter(|(_asset, version)| version > &latest_local_manifest.version && version <= &latest_remote.1)
+            .filter(|(_asset, version)| version > &installed_version && version <= &latest_remote.1)
             .collect::<Vec<_>>();
 
         remotes_greater_than_local.sort_by(|a, b| a.1.cmp(&b.1));
@@ -402,114 +396,174 @@ impl UpdateManager {
         info!(
             "Found {} delta updates between {} and {}.",
             remotes_greater_than_local.len(),
-            latest_local_manifest.version,
+            installed_version,
             latest_remote.1
         );
-        UpdateInfo::new_delta(latest_remote.0.clone(), local_asset, remotes_greater_than_local)
+        let base = assets_and_versions
+            .iter()
+            .find(|(asset, version)| asset.Type.eq_ignore_ascii_case("Full") && version == &installed_version)
+            .map(|(asset, _)| (*asset).clone())
+            .unwrap_or_else(|| self.installed_release_asset());
+        UpdateInfo::new_delta(latest_remote.0.clone(), base, remotes_greater_than_local)
+    }
+
+    /// Whether deltas can be staged against the installed app folder: Windows only, and only when it holds a file manifest.
+    fn can_stage_deltas(&self) -> bool {
+        cfg!(windows)
+            && self
+                .inner
+                .locator
+                .get_current_bin_dir()
+                .join(crate::file_manifest::MANIFEST_FILE_NAME)
+                .is_file()
+    }
+
+    /// Describes the installed version as a full release, for an update check whose feed does not list it.
+    fn installed_release_asset(&self) -> VelopackAsset {
+        let locator = &self.inner.locator;
+        let manifest = locator.get_manifest();
+        VelopackAsset {
+            PackageId: manifest.id.clone(),
+            Version: manifest.version.to_string(),
+            Type: "Full".to_string(),
+            FileName: locator
+                .get_ideal_local_nupkg_path(None, None)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            NotesMarkdown: manifest.release_notes.clone(),
+            NotesHtml: manifest.release_notes_html.clone(),
+            ..Default::default()
+        }
     }
 
     /// Downloads the specified updates to the local app packages directory. Progress is reported back to the caller via an optional Sender.
     /// This function will acquire a global update lock so may fail if there is already another update operation in progress.
-    /// - If the update contains delta packages and the delta feature is enabled
-    ///   this method will attempt to unpack and prepare them.
-    /// - If there is no delta update available, or there is an error preparing delta
-    ///   packages, this method will fall back to downloading the full version of the update.
+    /// - On Windows, if the update has delta packages within the delta limits and the installed app folder has a
+    ///   file manifest, this method downloads them and stages the new version's files next to the install, so
+    ///   applying the update only swaps folders.
+    /// - Otherwise, or if staging fails, this method downloads the full package of the update.
+    ///
+    /// Afterwards the packages directory holds only this update; older packages, deltas and partial downloads are deleted.
     pub fn download_updates(&self, update: &UpdateInfo, progress: Option<Sender<i16>>) -> Result<(), Error> {
         let _mutex = &self.inner.locator.try_get_exclusive_lock()?;
         let packages_dir = &self.inner.locator.get_packages_dir();
 
         fs::create_dir_all(packages_dir)?;
         let final_target_file = local_package_path(packages_dir, &update.TargetFullRelease);
-        let partial_file = final_target_file.with_extension("partial");
+        let staged_dir = locator::staged_update_dir(&final_target_file);
+        let partial_file = final_target_file.with_extension(locator::PARTIAL_EXTENSION);
 
-        if final_target_file.exists() {
-            info!("Package already exists on disk, skipping download: '{:?}'", final_target_file);
+        if final_target_file.is_file() || staged_dir.is_dir() {
+            info!("Update already exists on disk, skipping download: '{:?}'", final_target_file);
             return Ok(());
         }
 
-        let old_nupkg_pattern = format!("{}/*.nupkg", packages_dir.to_string_lossy());
-        let old_partial_pattern = format!("{}/*.partial", packages_dir.to_string_lossy());
-        let delta_pattern = format!("{}/*-delta.nupkg", packages_dir.to_string_lossy());
-        let mut to_delete = Vec::new();
+        // collected before this download adds anything, so it holds only what this download replaces
+        let to_delete = find_download_artifacts(packages_dir);
 
-        fn find_files_to_delete(pattern: &str, to_delete: &mut Vec<PathBuf>) {
-            match glob::glob(pattern) {
-                Ok(paths) => {
-                    for path in paths.into_iter().flatten() {
-                        to_delete.push(path);
-                    }
-                }
+        let staged = self.should_stage_deltas(update)
+            && match self.download_and_stage_deltas(update, &staged_dir, progress.clone()) {
+                Ok(()) => true,
                 Err(e) => {
-                    error!("Error while searching for packages to clean: {}", e);
+                    warn!("Unable to stage delta updates ({}), falling back to full update...", e);
+                    false
                 }
-            }
-        }
+            };
 
-        find_files_to_delete(&old_nupkg_pattern, &mut to_delete);
-        find_files_to_delete(&old_partial_pattern, &mut to_delete);
-
-        if update.BaseRelease.is_some() && !update.DeltasToTarget.is_empty() {
-            info!("Beginning delta update process.");
-            if self.download_and_apply_delta_updates(update, &partial_file, progress.clone()).is_err() {
-                info!("Falling back to full update...");
-                self.inner
-                    .source
-                    .download_release_entry(&update.TargetFullRelease, &partial_file, progress)?;
-                self.verify_package_checksum(&partial_file, &update.TargetFullRelease)?;
-                info!("Successfully downloaded file: '{:?}'", partial_file);
-            }
+        if staged {
+            self.copy_staged_updater(&staged_dir);
         } else {
             self.inner
                 .source
                 .download_release_entry(&update.TargetFullRelease, &partial_file, progress)?;
             self.verify_package_checksum(&partial_file, &update.TargetFullRelease)?;
             info!("Successfully downloaded file: '{:?}'", partial_file);
-        }
 
-        info!("Renaming partial file to final target: '{:?}'", final_target_file);
-        fs::rename(&partial_file, &final_target_file)?;
+            info!("Renaming partial file to final target: '{:?}'", final_target_file);
+            fs::rename(&partial_file, &final_target_file)?;
 
-        find_files_to_delete(&delta_pattern, &mut to_delete);
-
-        // extract new Update.exe on Windows only
-        #[cfg(target_os = "windows")]
-        match crate::bundle::load_bundle_from_file(&final_target_file) {
-            Ok(bundle) => {
-                info!("Bundle loaded successfully.");
-                let update_exe_path = self.inner.locator.get_update_path();
-                if let Err(e) = bundle.extract_zip_predicate_to_path(|f| f.ends_with("Squirrel.exe"), update_exe_path) {
-                    error!("Error extracting Update.exe from bundle: {}", e);
+            #[cfg(target_os = "windows")]
+            match crate::bundle::load_bundle_from_file(&final_target_file) {
+                Ok(bundle) => {
+                    let update_exe_path = self.inner.locator.get_update_path();
+                    if let Err(e) = bundle.extract_zip_predicate_to_path(|f| f == crate::file_manifest::UPDATER_ENTRY_NAME, update_exe_path) {
+                        error!("Error extracting Update.exe from bundle: {}", e);
+                    }
                 }
-            }
-            Err(e) => {
-                error!("Error loading bundle: {}", e);
+                Err(e) => {
+                    error!("Error loading bundle: {}", e);
+                }
             }
         }
 
         for path in to_delete {
-            info!("Deleting up old package: '{:?}'", path);
-            let _ = fs::remove_file(&path);
+            remove_download_artifact(&path);
         }
 
         Ok(())
     }
 
-    fn download_and_apply_delta_updates(&self, update: &UpdateInfo, output_file: &PathBuf, progress: Option<Sender<i16>>) -> Result<(), Error> {
+    /// Whether to try deltas for this update: there are some, they can be staged here, and they are within the limits.
+    fn should_stage_deltas(&self, update: &UpdateInfo) -> bool {
+        let count = update.DeltasToTarget.len();
+        if count == 0 {
+            return false;
+        }
+        if !self.can_stage_deltas() {
+            info!("Delta updates need Windows and an installed file manifest, downloading the full update.");
+            return false;
+        }
+        let size: u64 = update.DeltasToTarget.iter().map(|d| d.Size).sum();
+        let max = self.inner.options.MaximumDeltasBeforeFallback;
+        if count as i64 > max as i64 || size > update.TargetFullRelease.Size {
+            info!(
+                "There are too many deltas ({} > {}) or the sum of their size ({} > {}) is too large, downloading the full update.",
+                count, max, size, update.TargetFullRelease.Size
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Downloads and verifies the deltas, then has the updater build the new version in `staged_dir`. The deltas are
+    /// deleted afterwards whether staging worked or not.
+    fn download_and_stage_deltas(&self, update: &UpdateInfo, staged_dir: &Path, progress: Option<Sender<i16>>) -> Result<(), Error> {
         let packages_dir = self.inner.locator.get_packages_dir();
-        let base_release_path = local_package_path(&packages_dir, update.BaseRelease.as_ref().unwrap());
+        let mut downloaded: Vec<PathBuf> = Vec::new();
+        let result = self
+            .download_deltas(update, &packages_dir, &mut downloaded, &progress)
+            .and_then(|delta_files| {
+                if let Some(progress) = &progress {
+                    let _ = progress.send(70);
+                }
+                self.run_stage(&delta_files, staged_dir)
+            });
+        for path in downloaded {
+            let _ = fs::remove_file(path);
+        }
+        if result.is_ok() {
+            if let Some(progress) = &progress {
+                let _ = progress.send(100);
+            }
+        }
+        result
+    }
 
-        let mut args: Vec<OsString> = vec![
-            "patch".into(),
-            "--old".into(),
-            base_release_path.clone().into(),
-            "--output".into(),
-            output_file.clone().into(),
-        ];
-
+    fn download_deltas(
+        &self,
+        update: &UpdateInfo,
+        packages_dir: &Path,
+        downloaded: &mut Vec<PathBuf>,
+        progress: &Option<Sender<i16>>,
+    ) -> Result<Vec<PathBuf>, Error> {
         let count = update.DeltasToTarget.len() as f64;
+        let mut delta_files = Vec::with_capacity(update.DeltasToTarget.len());
         for (i, delta) in update.DeltasToTarget.iter().enumerate() {
-            let delta_file = local_package_path(&packages_dir, delta);
-            let partial_file = delta_file.with_extension("partial");
+            let delta_file = local_package_path(packages_dir, delta);
+            let partial_file = delta_file.with_extension(locator::PARTIAL_EXTENSION);
+            downloaded.push(partial_file.clone());
+            downloaded.push(delta_file.clone());
 
             info!("Downloading delta package: '{}'", delta.FileName);
             // each delta reports its download within its share of the 0-70% range
@@ -521,33 +575,62 @@ impl UpdateManager {
 
             fs::rename(&partial_file, &delta_file)?;
             debug!("Successfully downloaded file: '{}'", delta.FileName);
-            if let Some(progress) = &progress {
+            if let Some(progress) = progress {
                 let _ = progress.send(((i + 1) as f64 / count * 70.0) as i16);
             }
+            delta_files.push(delta_file);
+        }
+        Ok(delta_files)
+    }
 
+    /// Runs `Update.exe stage` to build the new version from the installed app folder and the deltas.
+    fn run_stage(&self, delta_files: &[PathBuf], staged_dir: &Path) -> Result<(), Error> {
+        let mut args: Vec<OsString> = vec![
+            "stage".into(),
+            "--silent".into(),
+            "--old-dir".into(),
+            absolute_path(&self.inner.locator.get_current_bin_dir()).into(),
+            "--output-dir".into(),
+            absolute_path(staged_dir).into(),
+        ];
+        for delta_file in delta_files {
             args.push("--delta".into());
-            args.push(delta_file.into());
+            args.push(absolute_path(delta_file).into());
         }
 
-        info!("Applying {} patches to {:?}.", update.DeltasToTarget.len(), output_file);
-
-        if let Some(progress) = &progress {
-            let _ = progress.send(70);
+        info!("Staging {} delta packages into {:?}.", delta_files.len(), staged_dir);
+        let mut command = std::process::Command::new(self.inner.locator.get_update_path());
+        command.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-
-        let output = std::process::Command::new(self.inner.locator.get_update_path()).args(args).output()?;
-        if output.status.success() {
-            info!("Successfully applied delta updates.");
-        } else {
+        let output = command.output()?;
+        if !output.status.success() {
             let error_message = String::from_utf8_lossy(&output.stderr);
-            error!("Error applying delta updates: {}", error_message);
-            return Err(Error::Io(std::io::Error::other("Process exited with non-zero status")));
+            error!("Error staging delta updates ({}): {}", output.status, error_message);
+            return Err(Error::Io(std::io::Error::other(format!("Staging exited with {}", output.status))));
         }
-
-        if let Some(progress) = &progress {
-            let _ = progress.send(100);
+        if !staged_dir.is_dir() {
+            return Err(Error::Io(std::io::Error::other(format!("Staging did not create {:?}", staged_dir))));
         }
+        info!("Successfully staged delta updates.");
         Ok(())
+    }
+
+    /// Copies the updater a delta carried over the one at the install root, as a full download does from its package.
+    fn copy_staged_updater(&self, staged_dir: &Path) {
+        let staged_updater = staged_dir.join(locator::STAGED_ROOT_DIR).join(crate::file_manifest::UPDATER_FILE_NAME);
+        if !staged_updater.is_file() {
+            return;
+        }
+        let update_exe_path = self.inner.locator.get_update_path();
+        // the updater has only just exited, so its file can still be held briefly
+        match misc::retry_io(|| fs::copy(&staged_updater, &update_exe_path)) {
+            Ok(_) => info!("Copied the staged Update.exe to {:?}", update_exe_path),
+            Err(e) => error!("Error copying the staged Update.exe to {:?}: {}", update_exe_path, e),
+        }
     }
 
     fn verify_package_checksum(&self, file: &Path, asset: &VelopackAsset) -> Result<(), Error> {
@@ -643,11 +726,15 @@ impl UpdateManager {
     {
         let to_apply = to_apply.as_ref();
         let pkg_path = local_package_path(&self.inner.locator.get_packages_dir(), to_apply);
-
-        if !pkg_path.exists() {
+        let staged_dir = locator::staged_update_dir(&pkg_path);
+        let pkg_path = if staged_dir.is_dir() {
+            staged_dir
+        } else if pkg_path.is_file() {
+            pkg_path
+        } else {
             error!("Package does not exist on disk: '{:?}'", pkg_path);
             return Err(Error::FileNotFound(pkg_path));
-        }
+        };
 
         let mut args: Vec<OsString> = Vec::new();
         args.push("apply".into());
@@ -704,19 +791,68 @@ fn local_package_path(packages_dir: &Path, asset: &VelopackAsset) -> PathBuf {
     packages_dir.join(misc::get_safe_filename(&asset.FileName))
 }
 
-/// Converts a local manifest and path into a VelopackAsset.
-pub(crate) fn local_path_to_asset(manifest: &Manifest, path: &Path) -> VelopackAsset {
+/// Converts a local package or staged update into a VelopackAsset. A staged update is named after the full package it
+/// stands for, so applying the asset finds the staged folder, and has a size of 0.
+pub(crate) fn local_update_to_asset(update: &LocalUpdate) -> VelopackAsset {
+    let manifest = &update.manifest;
     VelopackAsset {
         PackageId: manifest.id.clone(),
         Version: manifest.version.to_string(),
         Type: "Full".to_string(),
-        FileName: path.file_name().unwrap().to_string_lossy().to_string(),
+        FileName: update.package_file_name(),
         SHA1: String::new(),
         SHA256: String::new(),
-        Size: path.metadata().map(|m| m.len()).unwrap_or(0),
+        Size: match update.kind {
+            LocalUpdateKind::Package => update.path.metadata().map(|m| m.len()).unwrap_or(0),
+            LocalUpdateKind::Staged => 0,
+        },
         NotesMarkdown: manifest.release_notes.clone(),
         NotesHtml: manifest.release_notes_html.clone(),
     }
+}
+
+/// Everything a download leaves in the packages directory: full and delta packages, staged update folders, and
+/// partial downloads or staged folders.
+fn find_download_artifacts(packages_dir: &Path) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(packages_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            error!("Error while searching for packages to clean: {}", e);
+            return Vec::new();
+        }
+    };
+    let staged_suffix = format!(".{}", locator::STAGED_EXTENSION);
+    let partial_suffix = format!(".{}", locator::PARTIAL_EXTENSION);
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            name.ends_with(&partial_suffix) || (is_dir && name.ends_with(&staged_suffix)) || (!is_dir && name.ends_with(".nupkg"))
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn remove_download_artifact(path: &Path) {
+    info!("Deleting old package: '{:?}'", path);
+    let result = if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    if let Err(e) = result {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            warn!("Unable to delete {:?}: {}", path, e);
+        }
+    }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().map(|dir| dir.join(path)).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Returns a sender that forwards 0-100 progress values to `sender`, scaled into `start..end`, from a background

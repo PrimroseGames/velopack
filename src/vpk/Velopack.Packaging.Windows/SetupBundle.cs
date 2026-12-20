@@ -5,12 +5,12 @@ namespace Velopack.Packaging.Windows;
 
 public static class SetupBundle
 {
-    private static readonly byte[] SquirrelBundleSignature = [
-        // 64 bytes represent the bundle signature: SHA-256 for "squirrel bundle"
-        0x94, 0xf0, 0xb1, 0x7b, 0x68, 0x93, 0xe0, 0x29,
-        0x37, 0xeb, 0x34, 0xef, 0x53, 0xaa, 0xe7, 0xd4,
-        0x2b, 0x54, 0xf5, 0x70, 0x7e, 0xf5, 0xd6, 0xf5,
-        0x78, 0x54, 0x98, 0x3e, 0x5e, 0x94, 0xed, 0x7d
+    private static readonly byte[] BundleSignature = [
+        // 64 bytes represent the bundle signature: SHA-256 for "primrose bundle"
+        0xfb, 0xa5, 0xc6, 0xa3, 0xbc, 0xb4, 0x3b, 0x90,
+        0xfe, 0xf6, 0xac, 0x21, 0x1a, 0xc2, 0x33, 0xf2,
+        0xb9, 0xb6, 0x88, 0xee, 0x2c, 0x24, 0x16, 0xa1,
+        0x4d, 0x87, 0xfc, 0x62, 0x69, 0xab, 0xd1, 0xa6
     ];
 
     public static bool IsBundle(string setupPath, out long bundleOffset, out long bundleLength)
@@ -23,7 +23,7 @@ public static class SetupBundle
             using var memoryMappedFile = MemoryMappedFile.CreateFromFile(setupPath, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
             using MemoryMappedViewAccessor accessor = memoryMappedFile.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
 
-            int position = SearchInFile(accessor, SquirrelBundleSignature);
+            int position = SearchInFile(accessor, BundleSignature);
             if (position == -1) {
                 throw new Exception("PlaceHolderNotFoundInAppHostException");
             }
@@ -61,7 +61,7 @@ public static class SetupBundle
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             // 8 bytes represent the package length
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            .. SquirrelBundleSignature
+            .. BundleSignature
         ];
 
         var data = new byte[16];

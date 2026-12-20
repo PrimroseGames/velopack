@@ -1,6 +1,9 @@
 use crate::shared::{self, OperationWait};
 use anyhow::{bail, Result};
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 use velopack::{constants, locator, locator::VelopackLocator};
 
 #[cfg(target_os = "linux")]
@@ -16,9 +19,6 @@ pub enum HookRunMode {
     None,
     /// Run all hooks (pre and post).
     All,
-    /// Only run post-apply hooks (e.g. --veloapp-updated). Used during legacy migration
-    /// where the obsolete hook is irrelevant but the app needs to know it was updated.
-    PostOnly,
 }
 
 pub fn apply(
@@ -32,17 +32,19 @@ pub fn apply(
     shared::operation_wait(wait);
 
     let packages_dir = locator.get_packages_dir();
-    let package = package.cloned().or_else(|| locator::find_latest_full_package(&packages_dir).map(|x| x.0));
+    let package = package
+        .cloned()
+        .or_else(|| locator::find_latest_local_update(&packages_dir).map(|u| u.path));
 
     match package {
         Some(package) => {
             info!(
-                "Getting ready to apply package to {} ver {}: {:?}",
+                "Getting ready to apply update to {} ver {}: {:?}",
                 locator.get_manifest_id(),
                 locator.get_manifest_version_full_string(),
                 package
             );
-            match apply_package_impl(locator, &package, hook_mode) {
+            match apply_any_impl(locator, &package, hook_mode) {
                 Ok(applied_locator) => {
                     info!(
                         "Package version {} applied successfully.",
@@ -66,7 +68,23 @@ pub fn apply(
             if restart {
                 shared::start_package(locator, exe_args, Some(constants::HOOK_ENV_RESTART))?;
             }
-            bail!("Failed to locate full package to apply. Please provide with the --package {{path}} argument");
+            bail!("Failed to locate an update to apply. Please provide one with the --package {{path}} argument");
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_any_impl(locator: &VelopackLocator, package: &Path, hook_mode: HookRunMode) -> Result<VelopackLocator> {
+    apply_package_impl(locator, package, hook_mode)
+}
+
+/// Staged update folders are built on Windows only; one found here is unusable, so it is removed.
+#[cfg(not(target_os = "windows"))]
+fn apply_any_impl(locator: &VelopackLocator, package: &Path, hook_mode: HookRunMode) -> Result<VelopackLocator> {
+    if package.is_dir() {
+        warn!("Deleting staged update {:?}, which this platform cannot apply.", package);
+        let _ = remove_dir_all::remove_dir_all(package);
+        bail!("Staged update folders can only be applied on Windows.");
+    }
+    apply_package_impl(locator, &package.to_path_buf(), hook_mode)
 }

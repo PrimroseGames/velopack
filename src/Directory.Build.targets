@@ -8,7 +8,7 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/velopack/velopack</PackageProjectUrl>
     <RepositoryUrl>https://github.com/velopack/velopack</RepositoryUrl>
-    <PackageTags>windows;macos;osx;updater;dotnet;installer;desktop;squirrel;velopack;autoupdate;automatic-updates</PackageTags>
+    <PackageTags>windows;macos;osx;updater;dotnet;installer;desktop;velopack;autoupdate;automatic-updates</PackageTags>
     <PackageIcon>Velopack_200.png</PackageIcon>
     <PackageReadmeFile>README_NUGET.md</PackageReadmeFile>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>

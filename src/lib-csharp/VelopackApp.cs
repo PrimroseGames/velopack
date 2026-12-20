@@ -202,11 +202,6 @@ namespace Velopack
                 new { Key = "--veloapp-updated", Value = _update ?? defaultBlock },
                 new { Key = "--veloapp-obsolete", Value = _obsolete ?? defaultBlock },
                 new { Key = "--veloapp-uninstall", Value = _uninstall ?? defaultBlock },
-                // ignore the legacy hooks
-                new { Key = "--squirrel-install", Value = defaultBlock },
-                new { Key = "--squirrel-updated", Value = defaultBlock },
-                new { Key = "--squirrel-obsolete", Value = defaultBlock },
-                new { Key = "--squirrel-uninstall", Value = defaultBlock },
             }.ToDictionary(k => k.Key, v => v.Value, StringComparer.OrdinalIgnoreCase);
             if (args.Length >= 2 && fastExitlookup.TryGetValue(args[0], out var hook)) {
                 try {
@@ -231,7 +226,6 @@ namespace Velopack
 
             var firstrun = !String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("VELOPACK_FIRSTRUN"));
             var restarted = !String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("VELOPACK_RESTART"));
-            var localPackages = locator.GetLocalPackages();
             var latestLocal = locator.GetLatestLocalFullPackage();
 
             Environment.SetEnvironmentVariable("VELOPACK_FIRSTRUN", null);
@@ -250,21 +244,13 @@ namespace Velopack
                 }
             }
 
-            // clean up old versions of the app
-            var pkgPath = locator.PackagesDir;
-            if (pkgPath != null) {
-                foreach (var package in localPackages) {
-                    if (package.Type == VelopackAssetType.Full && (package.Version == latestLocal?.Version || package.Version == myVersion)) {
-                        continue;
-                    }
-
-                    try {
-                        log.Info("Removing old package: " + package.FileName);
-                        var p = Path.Combine(pkgPath, package.FileName);
-                        File.Delete(p);
-                    } catch (Exception ex) {
-                        log.Error(ex, $"Failed to remove old package '{package.FileName}'");
-                    }
+            // keep only the newest downloaded update; partials may belong to a download in progress
+            if (locator.PackagesDir != null) {
+                try {
+                    var keep = latestLocal != null ? locator.GetPendingUpdatePath(latestLocal) : null;
+                    locator.DeletePackagesExcept(keep, includePartials: false);
+                } catch (Exception ex) {
+                    log.Error(ex, "Failed to remove old packages.");
                 }
             }
 

@@ -61,7 +61,7 @@ public class AzureTrustedSigningPackTests
             .Where(f => PathUtil.FileIsLikelyPEImage(f))
             .ToArray();
         Assert.Contains(packagedPe, f => Path.GetFileName(f) == "TestApp.exe");
-        Assert.Contains(packagedPe, f => Path.GetFileName(f) == "Squirrel.exe");
+        Assert.Contains(packagedPe, f => Path.GetFileName(f) == "Update.exe");
         foreach (var file in packagedPe) {
             if (originallySigned.TryGetValue(Path.GetRelativePath(appDir, file), out var originalBytes)) {
                 // left alone byte-for-byte (not verified here: the publisher's signature is not ours to check)

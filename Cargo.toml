@@ -22,7 +22,7 @@ homepage = "https://velopack.io"
 repository = "https://github.com/velopack/velopack"
 documentation = "https://docs.velopack.io"
 description = "Installer and automatic update framework for cross-platform desktop applications"
-keywords = ["update", "install", "velopack", "squirrel", "automatic-updates"]
+keywords = ["update", "install", "velopack", "automatic-updates"]
 categories = ["development-tools"]
 license = "MIT"
 edition = "2021"
@@ -61,7 +61,6 @@ strum = { version = "0.28", features = ["derive"] }
 remove_dir_all = "1.0"
 sha1 = "0.11"
 sha2 = "0.11"
-sha1_smol = "1.0"
 time = "0.3"
 os_info = "3.15"
 neon = "1"
@@ -90,7 +89,6 @@ log-panics = "2.1.0"
 uuid = { version = "1.29", features = ["v4", "fast-rng", "macro-diagnostics"] }
 walkdir = "2.5"
 rayon = "1.12"
-progress-streams = "1.1"
 pyo3 = { version = "0.30", features = ["macros", "anyhow"] }
 pyo3-build-config = "0.30"
 pyo3-log = "0.13"

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using Velopack.Util;
 
 namespace Velopack.NuGet
 {
@@ -26,7 +27,7 @@ namespace Velopack.NuGet
             Files = GetPackageFiles(zip).ToArray();
 
             if (loadUpdateExe) {
-                UpdateExeBytes = ReadFile(zip, f => f.FullName.EndsWith("Squirrel.exe"));
+                UpdateExeBytes = ReadFile(zip, f => f.FullName == CoreUtil.UpdaterEntryName);
             }
         }
 

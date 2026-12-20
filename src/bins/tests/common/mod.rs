@@ -1,3 +1,7 @@
+#![allow(dead_code)]
+
+pub mod delta;
+
 use std::path::PathBuf;
 
 pub fn find_fixtures() -> PathBuf {

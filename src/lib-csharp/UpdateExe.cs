@@ -52,7 +52,7 @@ namespace Velopack
         /// a new framework dependency.</param>
         /// <param name="restart">If true, restarts the application after updates are applied (or if they failed)</param>
         /// <param name="locator">The locator to use to find the path to Update.exe and the packages directory.</param>
-        /// <param name="toApply">The update package you wish to apply, can be left null.</param>
+        /// <param name="toApply">The downloaded update you wish to apply. If null, the newest downloaded update is applied.</param>
         /// <param name="waitPid">Optionally wait for the specified process to exit before continuing.</param>
         /// <param name="restartArgs">The arguments to pass to the application when it is restarted.</param>
         public static void Apply(IVelopackLocator? locator, VelopackAsset? toApply, bool silent, uint waitPid, bool restart,
@@ -66,8 +66,8 @@ namespace Velopack
 
             var entry = toApply ?? locator.GetLatestLocalFullPackage();
             if (entry != null && locator.PackagesDir != null) {
-                var pkg = locator.GetLocalPackagePath(entry);
-                if (File.Exists(pkg)) {
+                var pkg = locator.GetPendingUpdatePath(entry);
+                if (pkg != null) {
                     args.Add("--package");
                     args.Add(pkg);
                 }

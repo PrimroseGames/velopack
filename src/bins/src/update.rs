@@ -26,40 +26,27 @@ fn root_command() -> Command {
         .arg(arg!(--norestart "Do not restart the application after the update"))
         .arg(arg!(-w --wait "Wait for the parent process to terminate before applying the update").hide(true))
         .arg(arg!(--waitPid <PID> "Wait for the specified process to terminate before applying the update").value_parser(value_parser!(u32)))
-        .arg(arg!(-p --package <FILE> "Update package to apply").value_parser(value_parser!(PathBuf)))
+        .arg(arg!(-p --package <PATH> "Full package or staged update folder to apply; the newest in the packages directory if omitted").value_parser(value_parser!(PathBuf)))
         .arg(arg!([EXE_ARGS] "Arguments to pass to the started executable. Must be preceded by '--'.").required(false).last(true).num_args(0..).value_parser(value_parser!(OsString)))
     )
     .subcommand(Command::new("start")
         .about("Starts the currently installed version of the application")
-        .arg(arg!(-a --args <ARGS> "Legacy args format").aliases(vec!["processStartArgs", "process-start-args"]).hide(true).allow_hyphen_values(true).num_args(1).value_parser(value_parser!(OsString)))
         .arg(arg!(-w --wait "Wait for the parent process to terminate before starting the application").hide(true))
         .arg(arg!(--waitPid <PID> "Wait for the specified process to terminate before applying the update").value_parser(value_parser!(u32)))
         .arg(arg!([EXE_NAME] "The optional name of the binary to execute").value_parser(value_parser!(OsString)))
         .arg(arg!([EXE_ARGS] "Arguments to pass to the started executable. Must be preceded by '--'.").required(false).last(true).num_args(0..).value_parser(value_parser!(OsString)))
-        .long_flag_aliases(vec!["processStart", "processStartAndWait"])
-    )
-    .subcommand(Command::new("patch")
-        .about("Applies a series of delta bundles to a base file")
-        .arg(arg!(--old <FILE> "Base / old file to apply the patch to").required(true).value_parser(value_parser!(PathBuf)))
-        .arg(arg!(--delta <FILE> "The delta bundle to apply to the base package").required(true).action(ArgAction::Append).value_parser(value_parser!(PathBuf)))
-        .arg(arg!(--output <FILE> "The file to create with the patch applied").required(true).value_parser(value_parser!(PathBuf)))
     )
     .subcommand(Command::new("stage")
-        .about("Builds a new version's app folder from an installed app folder and a chain of delta packages")
+        .about("Builds a staged update folder from an installed app folder and a chain of delta packages")
         .arg(arg!(--"old-dir" <DIR> "Installed app folder to build from (absolute path); it is not modified").required(true).value_parser(value_parser!(PathBuf)))
         .arg(arg!(--delta <FILE> "Delta package (absolute path); repeat in version order").required(true).action(ArgAction::Append).value_parser(value_parser!(PathBuf)))
-        .arg(arg!(--"output-dir" <DIR> "Folder to build the new version in (absolute path); must not exist or be empty").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(arg!(--"output-dir" <DIR> "Staged update folder to create (absolute path); must not exist").required(true).value_parser(value_parser!(PathBuf)))
     )
     .arg(arg!(--verbose "Print debug messages to console / log").global(true))
     .arg(arg!(-s --silent "Don't show any prompts / dialogs").global(true))
     .arg(arg!(--rootDir <PATH> "Override the default locator root directory").alias("root").global(true).value_parser(value_parser!(PathBuf)))
     .arg(arg!(--packageDir <PATH> "Override the default packages directory").global(true).value_parser(value_parser!(PathBuf)))
     .arg(arg!(-l --log <PATH> "Override the default log file location").global(true).value_parser(value_parser!(PathBuf)))
-        // Legacy arguments should not be fully removed if it's possible to keep them
-        // Reason being is clap.ignore_errors(true) is not 100%, and sometimes old args can trip things up.
-    .arg(arg!(--forceLatest "Legacy argument").hide(true).global(true))
-    .arg(arg!(-r --restart "Legacy argument").hide(true).global(true))
-    .arg(arg!(--nocolor "Legacy argument").hide(true).global(true))
     .ignore_errors(true)
     .disable_help_subcommand(true)
     .flatten_help(true);
@@ -77,45 +64,6 @@ fn root_command() -> Command {
         .hide(true)
     );
     cmd
-}
-
-#[cfg(target_os = "windows")]
-fn try_parse_command_line_matches(input_args: Vec<String>) -> Result<ArgMatches> {
-    // Split the arguments manually to handle the legacy `--flag=value` syntax
-    // Also, replace `--processStartAndWait` with `--processStart --wait`
-    let mut args = Vec::new();
-    let mut preserve = false;
-    let mut first = true;
-    for arg in input_args {
-        if preserve || first {
-            args.push(arg);
-            first = false;
-        } else if arg == "--" {
-            args.push("--".to_string());
-            preserve = true;
-        } else if arg.eq_ignore_ascii_case("--processStartAndWait") {
-            args.push("--processStart".to_string());
-            args.push("--wait".to_string());
-        } else if arg.to_ascii_lowercase().starts_with("--processstartandwait=") {
-            let mut split_arg = arg.splitn(2, '=');
-            split_arg.next(); // Skip the `--processStartAndWait` part
-            args.push("--processStart".to_string());
-            args.push("--wait".to_string());
-            if let Some(rest) = split_arg.next() {
-                args.push(rest.to_string());
-            }
-        } else if arg.to_ascii_lowercase().starts_with("--processstart=") {
-            let mut split_arg = arg.splitn(2, '=');
-            split_arg.next(); // Skip the `--processStart` part
-            args.push("--processStart".to_string());
-            if let Some(rest) = split_arg.next() {
-                args.push(rest.to_string());
-            }
-        } else {
-            args.push(arg);
-        }
-    }
-    Ok(root_command().try_get_matches_from(&args)?)
 }
 
 fn get_flag_or_false(matches: &ArgMatches, id: &str) -> bool {
@@ -149,10 +97,7 @@ fn real_main() -> Result<()> {
     dialogs::init();
     shared::init_dialog_icon();
     if let Err(e) = main_inner() {
-        // The command parser uses `ignore_errors(true)` so that unknown / legacy arguments don't
-        // abort the updater. A side effect is that clap no longer prints --help / --version itself;
-        // those requests arrive here as an error which we must render manually. Unlike Setup,
-        // Update.exe runs unattended, so we never surface a dialog for genuine errors.
+        // ignore_errors(true) keeps unknown arguments from aborting, so --help / --version arrive here as errors to print
         if let Some(clap_err) = e.downcast_ref::<clap::Error>() {
             use clap::error::ErrorKind;
             if matches!(
@@ -170,9 +115,6 @@ fn real_main() -> Result<()> {
 }
 
 fn main_inner() -> Result<()> {
-    #[cfg(windows)]
-    let matches = try_parse_command_line_matches(env::args().collect())?;
-    #[cfg(unix)]
     let matches = root_command().try_get_matches()?;
 
     let silent = get_flag_or_false(&matches, "silent");
@@ -220,7 +162,6 @@ fn main_inner() -> Result<()> {
         "update-self" => update_self(location_context, subcommand_matches).map_err(|e| anyhow!("Update-self error: {}", e)),
         "start" => start(location_context, subcommand_matches).map_err(|e| anyhow!("Start error: {}", e)),
         "apply" => apply(location_context, subcommand_matches).map_err(|e| anyhow!("Apply error: {}", e)),
-        "patch" => patch(location_context, subcommand_matches).map_err(|e| anyhow!("Patch error: {}", e)),
         "stage" => stage(subcommand_matches).map_err(|e| anyhow!("Stage error: {:#}", e)),
         _ => bail!("Unknown subcommand '{subcommand}'. Try `--help` for more information."),
     };
@@ -230,39 +171,6 @@ fn main_inner() -> Result<()> {
         return Err(e);
     }
 
-    Ok(())
-}
-
-fn patch(_context: LocationContext, matches: &ArgMatches) -> Result<()> {
-    let old_file = matches.get_one::<PathBuf>("old");
-    let deltas: Vec<&PathBuf> = matches.get_many::<PathBuf>("delta").unwrap_or_default().collect();
-    let output_file = matches.get_one::<PathBuf>("output");
-
-    info!("Command: Patch");
-    info!("    Old File: {:?}", old_file);
-    info!("    Delta Files: {:?}", deltas);
-    info!("    Output File: {:?}", output_file);
-
-    if old_file.is_none() || deltas.is_empty() || output_file.is_none() {
-        bail!("Missing required arguments. Please provide --old, --delta, and --output.");
-    }
-
-    let temp_dir = match auto_locate_app_manifest(LocationContext::IAmUpdateExe) {
-        Ok(locator) => locator.get_temp_dir_rand16(),
-        Err(_) => {
-            let mut temp_dir = std::env::temp_dir();
-            let rand = shared::random_string(16);
-            temp_dir.push("velopack_".to_owned() + &rand);
-            temp_dir
-        }
-    };
-
-    let result = commands::delta(old_file.unwrap(), deltas, &temp_dir, output_file.unwrap());
-    let _ = remove_dir_all::remove_dir_all(temp_dir);
-
-    if let Err(e) = result {
-        bail!("Delta error: {}", e);
-    }
     Ok(())
 }
 
@@ -321,27 +229,22 @@ fn apply(context: LocationContext, matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn get_start_args(matches: &ArgMatches) -> (OperationWait, Option<&OsString>, Option<&OsString>, Option<Vec<OsString>>) {
-    let legacy_args = matches.get_one::<OsString>("args");
+fn get_start_args(matches: &ArgMatches) -> (OperationWait, Option<&OsString>, Option<Vec<OsString>>) {
     let exe_name = matches.get_one::<OsString>("EXE_NAME");
     let exe_args = get_exe_args(matches);
     let wait = get_op_wait(matches);
-    (wait, exe_name, legacy_args, exe_args)
+    (wait, exe_name, exe_args)
 }
 
 fn start(context: LocationContext, matches: &ArgMatches) -> Result<()> {
-    let (wait, exe_name, legacy_args, exe_args) = get_start_args(matches);
+    let (wait, exe_name, exe_args) = get_start_args(matches);
 
     info!("Command: Start");
     info!("    Wait: {:?}", wait);
     info!("    Exe Name: {:?}", exe_name);
     info!("    Exe Args: {:?}", exe_args);
-    if legacy_args.is_some() {
-        info!("    Legacy Args: {:?}", legacy_args);
-        warn!("Legacy args format is deprecated and will be removed in a future release. Please update your application to use the new format.");
-    }
 
-    commands::start(wait, context, exe_name, exe_args, legacy_args)
+    commands::start(wait, context, exe_name, exe_args)
 }
 
 #[cfg(target_os = "windows")]
@@ -392,16 +295,20 @@ fn update_self(context: LocationContext, _matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn parse(command: &[&str]) -> ArgMatches {
+    root_command().try_get_matches_from(command).unwrap()
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn test_cli_parse_handles_equals_spaces() {
-    let command = vec![
+    let matches = parse(&[
         "C:\\Some Path\\With = Spaces\\Update.exe",
         "apply",
         "--package",
         "C:\\Some Path\\With = Spaces\\Package.zip",
-    ];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
+    ]);
     let (wait, restart, package, exe_args) = get_apply_args(matches.subcommand_matches("apply").unwrap());
 
     assert_eq!(wait, OperationWait::NoWait);
@@ -413,15 +320,14 @@ fn test_cli_parse_handles_equals_spaces() {
 #[cfg(target_os = "windows")]
 #[test]
 fn test_cli_handles_root_dir_at_end() {
-    let command = vec![
+    let matches = parse(&[
         "C:\\Some Path\\With = Spaces\\Update.exe",
         "apply",
         "--package",
         "C:\\Package.zip",
         "--rootDir",
         "C:\\Some Path",
-    ];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
+    ]);
     let root = matches.get_one::<PathBuf>("rootDir");
     assert_eq!(root, Some(&PathBuf::from("C:\\Some Path")));
 }
@@ -429,8 +335,7 @@ fn test_cli_handles_root_dir_at_end() {
 #[cfg(target_os = "windows")]
 #[test]
 fn test_cli_handles_root_alias() {
-    let command = vec!["Update.exe", "apply", "--package", "C:\\Package.zip", "--root", "C:\\Some Path"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
+    let matches = parse(&["Update.exe", "apply", "--package", "C:\\Package.zip", "--root", "C:\\Some Path"]);
     let root = matches.get_one::<PathBuf>("rootDir");
     assert_eq!(root, Some(&PathBuf::from("C:\\Some Path")));
 }
@@ -438,7 +343,7 @@ fn test_cli_handles_root_alias() {
 #[cfg(target_os = "windows")]
 #[test]
 fn test_cli_handles_package_dir() {
-    let command = vec![
+    let matches = parse(&[
         "Update.exe",
         "apply",
         "--package",
@@ -447,94 +352,64 @@ fn test_cli_handles_package_dir() {
         "C:\\Root",
         "--packageDir",
         "C:\\Custom\\Packages",
-    ];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
+    ]);
     let root = matches.get_one::<PathBuf>("rootDir");
     let pkg_dir = matches.get_one::<PathBuf>("packageDir");
     assert_eq!(root, Some(&PathBuf::from("C:\\Root")));
     assert_eq!(pkg_dir, Some(&PathBuf::from("C:\\Custom\\Packages")));
 }
 
-#[cfg(target_os = "windows")]
 #[test]
-fn test_start_command_supports_legacy_commands() {
-    let command = vec!["Update.exe", "--processStart=hello.exe"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::NoWait);
-    assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, None);
+fn test_cli_apply_handles_wait_pid_and_args() {
+    let matches = parse(&["Update.exe", "apply", "--waitPid", "42", "--norestart", "--", "Foo=Bar", "--baz"]);
+    let (wait, restart, package, exe_args) = get_apply_args(matches.subcommand_matches("apply").unwrap());
+    assert_eq!(wait, OperationWait::WaitPid(42));
+    assert_eq!(restart, false);
+    assert_eq!(package, None);
+    assert_eq!(exe_args, Some(vec!["Foo=Bar".into(), "--baz".into()]));
+}
+
+#[test]
+fn test_start_command_forms() {
+    let matches = parse(&["Update.exe", "start"]);
+    let (wait, exe_name, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
+    assert_eq!(wait, OperationWait::NoWait);
+    assert_eq!(exe_name, None);
     assert_eq!(exe_args, None);
 
-    let command = vec!["Update.exe", "--processStart", "hello.exe"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::NoWait);
+    let matches = parse(&["Update.exe", "start", "hello.exe"]);
+    let (wait, exe_name, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
+    assert_eq!(wait, OperationWait::NoWait);
     assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, None);
     assert_eq!(exe_args, None);
 
-    let command = vec!["Update.exe", "--processStartAndWait=hello.exe"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
+    let matches = parse(&["Update.exe", "start", "-w", "hello.exe", "--", "Foo=Bar"]);
+    let (wait, exe_name, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
+    assert_eq!(wait, OperationWait::WaitParent);
     assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, None);
-    assert_eq!(exe_args, None);
-
-    let command = vec!["Update.exe", "--processStartAndWait=hello.exe", "--", "Foo=Bar"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
-    assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, None);
     assert_eq!(exe_args, Some(vec!["Foo=Bar".into()]));
 
-    let command = vec!["Update.exe", "--processStartAndWait", "hello.exe", "-a", "myarg"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
-    assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, Some(&"myarg".into()));
-    assert_eq!(exe_args, None);
-
-    let command = vec!["Update.exe", "--processStartAndWait", "hello.exe", "-a", "myarg"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
-    assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, Some(&"myarg".into()));
-    assert_eq!(exe_args, None);
-
-    let command = vec!["Update.exe", "--processStartAndWait", "hello.exe", "--processStartArgs", "myarg"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
-    assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, Some(&"myarg".into()));
-    assert_eq!(exe_args, None);
-
-    let command = vec!["Update.exe", "--processStartAndWait", "hello.exe", "--process-start-args", "myarg"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
-    assert_eq!(exe_name, Some(&"hello.exe".into()));
-    assert_eq!(legacy_args, Some(&"myarg".into()));
-    assert_eq!(exe_args, None);
-
-    let command = vec!["Update.exe", "--processStartAndWait", "-a", "myarg"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
+    let matches = parse(&["Update.exe", "start", "--waitPid", "7", "--", "-- -c \" asda --aasd"]);
+    let (wait, exe_name, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
+    assert_eq!(wait, OperationWait::WaitPid(7));
     assert_eq!(exe_name, None);
-    assert_eq!(legacy_args, Some(&"myarg".into()));
-    assert_eq!(exe_args, None);
+    assert_eq!(exe_args, Some(vec!["-- -c \" asda --aasd".into()]));
+}
 
-    let command = vec!["Update.exe", "--processStartAndWait", "-a", "-- -c \" asda --aasd"];
-    let matches = try_parse_command_line_matches(command.iter().map(|s| s.to_string()).collect()).unwrap();
-    let (wait_for_parent, exe_name, legacy_args, exe_args) = get_start_args(matches.subcommand_matches("start").unwrap());
-    assert_eq!(wait_for_parent, OperationWait::WaitParent);
-    assert_eq!(exe_name, None);
-    assert_eq!(legacy_args, Some(&"-- -c \" asda --aasd".into()));
-    assert_eq!(exe_args, None);
+#[cfg(target_os = "windows")]
+#[test]
+fn test_legacy_start_flags_are_not_commands() {
+    for command in [
+        &["Update.exe", "--processStart", "hello.exe"][..],
+        &["Update.exe", "--processStartAndWait=hello.exe"][..],
+    ] {
+        let matches = root_command().try_get_matches_from(command);
+        assert!(matches.map(|m| m.subcommand_name().is_none()).unwrap_or(true), "{:?}", command);
+    }
+    let matches = root_command().try_get_matches_from(["Update.exe", "start", "-a", "myarg"]);
+    let parsed_as_args = matches
+        .ok()
+        .and_then(|m| m.subcommand_matches("start").map(|s| s.try_get_one::<OsString>("args").is_ok()))
+        .unwrap_or(false);
+    assert!(!parsed_as_args);
 }

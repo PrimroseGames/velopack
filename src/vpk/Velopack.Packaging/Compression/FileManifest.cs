@@ -5,27 +5,27 @@ using System.Text;
 namespace Velopack.Packaging.Compression;
 
 /// <summary>One file of a package's app directory: its path below lib/app/, size and SHA-256.</summary>
-public sealed record SqManifestEntry(string Path, long Size, string Sha256);
+public sealed record FileManifestEntry(string Path, long Size, string Sha256);
 
 /// <summary>
 /// The list of files under lib/app/ of a full package (lib/app/sq.manifest): a 'sqmanifest 1' line, then one
 /// '&lt;sha256 hex&gt;\t&lt;size&gt;\t&lt;path&gt;' line per file, sorted by the UTF-8 bytes of the path.
 /// </summary>
-public sealed class SqManifest
+public sealed class FileManifest
 {
-    public const string FileName = "sq.manifest";
+    public const string FileName = "pkg.manifest";
 
     public const string EntryName = "lib/app/" + FileName;
 
-    private const string DeltaFileName = "sq.delta";
+    private const string DeltaFileName = "pkg.delta";
 
-    private const string Header = "sqmanifest 1";
+    private const string Header = "pkgmanifest 1";
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    private readonly Dictionary<string, SqManifestEntry> _byPath;
+    private readonly Dictionary<string, FileManifestEntry> _byPath;
 
-    public IReadOnlyList<SqManifestEntry> Entries { get; }
+    public IReadOnlyList<FileManifestEntry> Entries { get; }
 
     /// <summary>The manifest as it is stored in a package.</summary>
     public byte[] Bytes { get; }
@@ -33,12 +33,12 @@ public sealed class SqManifest
     /// <summary>Lowercase hex SHA-256 of <see cref="Bytes"/>.</summary>
     public string Sha256 { get; }
 
-    private SqManifest(List<SqManifestEntry> entries, byte[] bytes)
+    private FileManifest(List<FileManifestEntry> entries, byte[] bytes)
     {
         Entries = entries;
         Bytes = bytes;
         Sha256 = ToHex(SHA256.HashData(bytes));
-        _byPath = new Dictionary<string, SqManifestEntry>(entries.Count, StringComparer.Ordinal);
+        _byPath = new Dictionary<string, FileManifestEntry>(entries.Count, StringComparer.Ordinal);
         foreach (var e in entries) _byPath.Add(e.Path, e);
 
         foreach (var e in entries) {
@@ -49,10 +49,10 @@ public sealed class SqManifest
         }
     }
 
-    public bool TryGet(string path, out SqManifestEntry entry) => _byPath.TryGetValue(path, out entry!);
+    public bool TryGet(string path, out FileManifestEntry entry) => _byPath.TryGetValue(path, out entry!);
 
     /// <summary>Sorts and validates the entries and serializes them.</summary>
-    public static SqManifest Create(IEnumerable<SqManifestEntry> entries)
+    public static FileManifest Create(IEnumerable<FileManifestEntry> entries)
     {
         var list = entries.ToList();
         list.Sort((a, b) => CompareUtf8(a.Path, b.Path));
@@ -68,11 +68,11 @@ public sealed class SqManifest
             sb.Append(e.Sha256).Append('\t').Append(e.Size.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('\t').Append(e.Path).Append('\n');
         }
 
-        return new SqManifest(list, StrictUtf8.GetBytes(sb.ToString()));
+        return new FileManifest(list, StrictUtf8.GetBytes(sb.ToString()));
     }
 
     /// <summary>Parses a manifest, rejecting anything that is not in its exact canonical form.</summary>
-    public static SqManifest Parse(byte[] bytes)
+    public static FileManifest Parse(byte[] bytes)
     {
         string text;
         try {
@@ -88,7 +88,7 @@ public sealed class SqManifest
         var lines = text.Substring(0, text.Length - 1).Split('\n');
         if (lines[0] != Header) throw new InvalidDataException($"Manifest header is '{lines[0]}', expected '{Header}'.");
 
-        var entries = new List<SqManifestEntry>(lines.Length - 1);
+        var entries = new List<FileManifestEntry>(lines.Length - 1);
         for (int i = 1; i < lines.Length; i++) {
             var line = lines[i];
             int t1 = line.IndexOf('\t');
@@ -117,20 +117,20 @@ public sealed class SqManifest
                 if (c > 0) throw new InvalidDataException($"Manifest is not sorted: '{path}' follows '{entries[^1].Path}'.");
             }
 
-            entries.Add(new SqManifestEntry(path, size, hash));
+            entries.Add(new FileManifestEntry(path, size, hash));
         }
 
-        return new SqManifest(entries, bytes);
+        return new FileManifest(entries, bytes);
     }
 
     /// <summary>Reads lib/app/sq.manifest out of a package, decoding only that entry. Null if the package has none.</summary>
-    public static SqManifest? ReadFromPackage(string packageFile)
+    public static FileManifest? ReadFromPackage(string packageFile)
     {
         using var zip = new FileStream(packageFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
         return ReadFromPackage(zip, ZstdZipReader.ReadCentralDirectory(zip));
     }
 
-    internal static SqManifest? ReadFromPackage(FileStream zip, IReadOnlyList<ZstdZipReader.CentralEntry> centralDirectory)
+    internal static FileManifest? ReadFromPackage(FileStream zip, IReadOnlyList<ZstdZipReader.CentralEntry> centralDirectory)
     {
         var entry = centralDirectory.LastOrDefault(e => e.Name == EntryName);
         if (entry.Name == null) return null;
@@ -140,14 +140,14 @@ public sealed class SqManifest
     /// <summary>
     /// Builds the manifest of a package that has none by decoding and hashing each of its lib/app/ files, without writing them to disk.
     /// </summary>
-    public static SqManifest DeriveFromPackage(string packageFile, int maxParallelism = 0, CancellationToken cancelToken = default)
+    public static FileManifest DeriveFromPackage(string packageFile, int maxParallelism = 0, CancellationToken cancelToken = default)
     {
         if (maxParallelism <= 0) maxParallelism = Environment.ProcessorCount;
         var files = ZstdZipReader.ReadCentralDirectory(packageFile)
             .Where(e => e.Name.StartsWith("lib/app/", StringComparison.Ordinal) && !e.Name.EndsWith('/') && e.Name != EntryName)
             .ToArray();
 
-        var result = new SqManifestEntry[files.Length];
+        var result = new FileManifestEntry[files.Length];
         try {
             Parallel.For(
                 0,
@@ -158,7 +158,7 @@ public sealed class SqManifest
                     var e = files[i];
                     using var hash = new HashingStream();
                     ZstdZipReader.DecodeEntry(zip, e, hash);
-                    result[i] = new SqManifestEntry(e.Name.Substring("lib/app/".Length), e.UncompressedSize, ToHex(hash.GetHash()));
+                    result[i] = new FileManifestEntry(e.Name.Substring("lib/app/".Length), e.UncompressedSize, ToHex(hash.GetHash()));
                     return zip;
                 },
                 zip => zip.Dispose());

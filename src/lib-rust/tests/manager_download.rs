@@ -86,26 +86,13 @@ fn download_updates_keeps_traversing_asset_names_inside_packages_dir() {
     assert!(!temp_dir.path().join("Test.Squirrel-App-2.0.0-full.nupkg").exists());
 }
 
+// deltas are only used on Windows, from an install with a file manifest
+#[cfg(windows)]
 #[test]
 fn download_updates_reports_progress_while_downloading_deltas() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let root_dir = temp_dir.path().join("root");
-    let packages_dir = root_dir.join("packages");
-    let current_binary_dir = root_dir.join("current");
-    let update_exe_path = root_dir.join("Update.exe");
-
-    fs::create_dir_all(&packages_dir).unwrap();
-    fs::create_dir_all(&current_binary_dir).unwrap();
-    fs::write(&update_exe_path, []).unwrap();
-
-    let locator = VelopackLocatorConfig {
-        RootAppDir: root_dir,
-        UpdateExePath: update_exe_path,
-        PackagesDir: packages_dir,
-        ManifestPath: test_manifest_path(),
-        CurrentBinaryDir: current_binary_dir,
-        IsPortable: true,
-    };
+    let locator = test_locator(temp_dir.path());
+    fs::write(locator.CurrentBinaryDir.join("pkg.manifest"), "pkgmanifest 1\n").unwrap();
 
     let size = 1024 * 1024;
     let server = MockHttpServer::empty();

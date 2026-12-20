@@ -97,6 +97,35 @@ public class WindowsPackTests
     }
 
     [Fact]
+    public void PackRejectsUpdaterNameAtPackDirRoot()
+    {
+        Assert.SkipUnless(VelopackRuntimeInfo.IsWindows, "Windows only");
+
+        using var logger = _output.BuildLoggerFor<WindowsPackTests>();
+
+        using var _1 = TempUtil.GetTempDirectory(out var tmpOutput);
+        using var _2 = TempUtil.GetTempDirectory(out var tmpReleaseDir);
+
+        var exe = "testapp.exe";
+        PathHelper.CopyRustAssetTo(exe, tmpOutput);
+        File.WriteAllText(Path.Combine(tmpOutput, "update.EXE"), "app file");
+
+        var options = new WindowsPackOptions {
+            EntryExecutableName = exe,
+            ReleaseDir = new DirectoryInfo(tmpReleaseDir),
+            PackId = "Test.Squirrel-App",
+            PackVersion = "1.0.0",
+            TargetRuntime = RID.Parse("win-x64"),
+            PackDirectory = tmpOutput,
+        };
+
+        var runner = WindowsTestHelper.GetPackRunner(logger);
+        var ex = Assert.Throws<UserInfoException>(() => runner.Run(options).GetAwaiterResult());
+        Assert.Contains("update.EXE", ex.Message);
+        Assert.Contains("reserved for the updater", ex.Message);
+    }
+
+    [Fact]
     public void PortableStubNameMatchesUpdateStubName()
     {
         // Regression test for https://github.com/velopack/velopack/issues/982
@@ -292,21 +321,21 @@ public class WindowsPackTests
         var deltaV2 = Path.Combine(releaseDir, $"{id}-2.0.0-delta.nupkg");
         var entriesV2 = AppEntries(deltaV2);
         Assert.Contains("lib/app/NewFile.txt", entriesV2);
-        Assert.Contains("lib/app/sq.version", entriesV2);
-        Assert.Contains("lib/app/sq.delta", entriesV2);
+        Assert.Contains("lib/app/pkg.version", entriesV2);
+        Assert.Contains("lib/app/pkg.delta", entriesV2);
         Assert.True(entriesV2.Contains("lib/app/test_string.txt") || entriesV2.Contains("patch/test_string.txt"));
         Assert.DoesNotContain("lib/app/TestApp.dll", entriesV2);
         Assert.DoesNotContain("lib/app/TestApp.exe", entriesV2);
-        Assert.Equal(SqManifest.EntryName, entriesV2[^1]);
+        Assert.Equal(FileManifest.EntryName, entriesV2[^1]);
         Assert.Equal(
-            SqManifest.ReadFromPackage(Path.Combine(releaseDir, $"{id}-2.0.0-full.nupkg"))!.Bytes,
-            SqManifest.ReadFromPackage(deltaV2)!.Bytes);
+            FileManifest.ReadFromPackage(Path.Combine(releaseDir, $"{id}-2.0.0-full.nupkg"))!.Bytes,
+            FileManifest.ReadFromPackage(deltaV2)!.Bytes);
 
         // a removed file is simply absent from the next manifest
         var deltaV3 = Path.Combine(releaseDir, $"{id}-3.0.0-delta.nupkg");
         Assert.DoesNotContain(AppEntries(deltaV3), n => n.EndsWith("NewFile.txt"));
-        Assert.False(SqManifest.ReadFromPackage(deltaV3)!.TryGet("NewFile.txt", out _));
-        Assert.True(SqManifest.ReadFromPackage(deltaV2)!.TryGet("NewFile.txt", out _));
+        Assert.False(FileManifest.ReadFromPackage(deltaV3)!.TryGet("NewFile.txt", out _));
+        Assert.True(FileManifest.ReadFromPackage(deltaV2)!.TryGet("NewFile.txt", out _));
     }
 
     internal static async Task PackTestAppVariant(string variant, string id, string version, string testString, string releaseDir, ILogger logger)
@@ -428,9 +457,9 @@ public class WindowsPackTests
         Assert.True(File.Exists(nupkgPath));
         ZstdZip.ExtractToDirectory(logger.ToVelopackLogger(), nupkgPath, unzipDir);
 
-        var squirrelExePath = Path.Combine(unzipDir, "lib", "app", "Squirrel.exe");
-        Assert.True(File.Exists(squirrelExePath), "Expected Squirrel.exe (Update.exe) in the package");
-        AssertMachineType(squirrelExePath, expectedMachineType);
+        var updateExePath = Path.Combine(unzipDir, "lib", "app", "Update.exe");
+        Assert.True(File.Exists(updateExePath), "Expected Update.exe in the package");
+        AssertMachineType(updateExePath, expectedMachineType);
 
         var setupPath = Path.Combine(tmpReleaseDir, $"{id}-win-Setup.exe");
         Assert.True(File.Exists(setupPath), "Expected Setup.exe in the release dir");

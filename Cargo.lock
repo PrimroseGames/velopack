@@ -3522,12 +3522,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "progress-streams"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e965d96c8162c607b0cd8d66047ad3c9fd35273c134d994327882c6e47f986a7"
-
-[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4263,12 +4257,6 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
-
-[[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -5203,7 +5191,6 @@ version = "0.0.0-local"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
- "glob",
  "lazy_static",
  "libc",
  "log",
@@ -5253,7 +5240,6 @@ dependencies = [
  "os_info",
  "pretty-bytes-rust",
  "pretty_assertions",
- "progress-streams",
  "rand 0.10.4",
  "rayon",
  "regex",
@@ -5261,7 +5247,6 @@ dependencies = [
  "same-file",
  "semver",
  "serial_test",
- "sha1_smol",
  "sha2",
  "simplelog",
  "strsim 0.11.1",

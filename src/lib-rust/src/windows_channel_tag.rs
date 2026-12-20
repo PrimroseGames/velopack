@@ -122,7 +122,7 @@ pub fn patch_installed_channel(root_app_dir: &Path, channel: &str) -> Result<()>
         bail!("Refusing to patch invalid channel (must match ^[a-z0-9-]{{1,64}}$)");
     }
 
-    let manifest_path = root_app_dir.join("current").join("sq.version");
+    let manifest_path = root_app_dir.join("current").join(crate::file_manifest::VERSION_FILE_NAME);
     let xml = fs::read_to_string(&manifest_path).with_context(|| format!("Failed to read manifest at {:?}", manifest_path))?;
 
     const START_TAG: &str = "<channel>";
@@ -201,7 +201,7 @@ pub mod test_support {
     }
 
     /// A representative installed `sq.version` manifest with `<channel>win</channel>`.
-    pub const SQ_VERSION_FIXTURE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+    pub const VERSION_MANIFEST_FIXTURE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
 <metadata>
 <id>MyTestApp</id>
@@ -216,12 +216,12 @@ pub mod test_support {
 </metadata>
 </package>"#;
 
-    /// Writes `{root}/current/sq.version` containing [`SQ_VERSION_FIXTURE`]; returns the manifest path.
+    /// Writes `{root}/current/sq.version` containing [`VERSION_MANIFEST_FIXTURE`]; returns the manifest path.
     pub fn write_install_fixture(root: &Path) -> PathBuf {
         let current = root.join("current");
         fs::create_dir_all(&current).unwrap();
-        let manifest = current.join("sq.version");
-        fs::write(&manifest, SQ_VERSION_FIXTURE).unwrap();
+        let manifest = current.join(crate::file_manifest::VERSION_FILE_NAME);
+        fs::write(&manifest, VERSION_MANIFEST_FIXTURE).unwrap();
         manifest
     }
 }
@@ -386,7 +386,10 @@ mod tests {
         let (tmp, manifest) = make_install_fixture();
         patch_installed_channel(tmp.path(), "beta").unwrap();
         let patched = fs::read_to_string(&manifest).unwrap();
-        assert_eq!(patched, SQ_VERSION_FIXTURE.replace("<channel>win</channel>", "<channel>beta</channel>"));
+        assert_eq!(
+            patched,
+            VERSION_MANIFEST_FIXTURE.replace("<channel>win</channel>", "<channel>beta</channel>")
+        );
         // the atomic-write temp file must not be left behind
         assert!(!manifest.with_extension("version.tmp").exists());
     }
@@ -395,7 +398,7 @@ mod tests {
     fn patch_is_idempotent_for_same_channel() {
         let (tmp, manifest) = make_install_fixture();
         patch_installed_channel(tmp.path(), "win").unwrap();
-        assert_eq!(fs::read_to_string(&manifest).unwrap(), SQ_VERSION_FIXTURE);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), VERSION_MANIFEST_FIXTURE);
     }
 
     #[test]
@@ -405,7 +408,7 @@ mod tests {
             assert!(patch_installed_channel(tmp.path(), bad).is_err(), "channel {:?} should be rejected", bad);
         }
         // file untouched
-        assert_eq!(fs::read_to_string(&manifest).unwrap(), SQ_VERSION_FIXTURE);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), VERSION_MANIFEST_FIXTURE);
     }
 
     #[test]
@@ -419,7 +422,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let current = tmp.path().join("current");
         fs::create_dir_all(&current).unwrap();
-        fs::write(current.join("sq.version"), "<package><metadata><id>x</id></metadata></package>").unwrap();
+        fs::write(current.join("pkg.version"), "<package><metadata><id>x</id></metadata></package>").unwrap();
         assert!(patch_installed_channel(tmp.path(), "beta").is_err());
     }
 }

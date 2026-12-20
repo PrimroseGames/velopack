@@ -4,9 +4,6 @@ pub use apply::*;
 mod start;
 pub use start::*;
 
-mod patch;
-pub use patch::*;
-
 mod stage;
 pub use stage::*;
 

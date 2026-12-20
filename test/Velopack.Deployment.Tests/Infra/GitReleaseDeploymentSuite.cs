@@ -303,8 +303,6 @@ public abstract class GitReleaseDeploymentSuite
         using var log = CreateLogger();
         await using var scope = await CreateScopeAsync(log);
 
-        // "win" is the Windows default channel, set explicitly for determinism — it exercises the extra
-        // legacy 'RELEASES' asset branch, which only runs for that exact channel name.
         var channel = "win";
         var tag = MakeTag(channel);
         var pack = ReleaseFixtures.GetCachedPackWithNotes(AppId, channel, log, NotesContent, "1.0.0");
@@ -315,7 +313,7 @@ public abstract class GitReleaseDeploymentSuite
                 Publish = true,
             }, log);
 
-            var release = await GetSingleReleaseWithAssetsAsync(scope, $"releases.{channel}.json", "RELEASES");
+            var release = await GetSingleReleaseWithAssetsAsync(scope, $"releases.{channel}.json");
             Assert.False(release.Draft, "release should have been published (not left as a draft)");
             Assert.Equal("GitRelApp v1.0.0", release.Name);
             Assert.Equal(tag ?? "1.0.0", release.TagName);
@@ -324,7 +322,7 @@ public abstract class GitReleaseDeploymentSuite
                 release.Body.Trim().ReplaceLineEndings("\n"));
             Assert.Contains(release.AssetNames, a => a.StartsWith($"{AppId}-1.0.0") && a.EndsWith("-full.nupkg"));
             Assert.Contains($"releases.{channel}.json", release.AssetNames);
-            Assert.Contains("RELEASES", release.AssetNames);
+            Assert.DoesNotContain("RELEASES", release.AssetNames);
         } finally {
             TryDeleteDir(pack.ReleaseDir);
         }
@@ -347,8 +345,6 @@ public abstract class GitReleaseDeploymentSuite
             Assert.True(release.Draft, "release should have been left as a draft");
             Assert.Equal(tag ?? "1.0.0", release.TagName);
             Assert.Contains($"releases.{channel}.json", release.AssetNames);
-            // the legacy RELEASES feed is only uploaded for the windows default channel
-            Assert.DoesNotContain("RELEASES", release.AssetNames);
         } finally {
             TryDeleteDir(pack.ReleaseDir);
         }

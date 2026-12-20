@@ -1,5 +1,4 @@
-﻿using System.Text;
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 using Velopack.Core;
 using Velopack.NuGet;
 using Velopack.Util;
@@ -100,31 +99,7 @@ public class ReleaseEntryHelper
     public static async Task UpdateReleaseFilesAsync(string outputDir, ILogger log)
     {
         var releases = await GetReleasesFromDirAsync(outputDir).ConfigureAwait(false);
-        foreach (var releaseFile in Directory.EnumerateFiles(outputDir, "RELEASES*")) {
-            File.Delete(releaseFile);
-        }
-
         foreach (var kvp in releases) {
-            var exclude = kvp.Value.Where(x => x.Version.ReleaseLabels.Any(r => r.Contains('.')) || x.Version.HasMetadata).ToArray();
-            if (exclude.Any()) {
-                log.Warn(
-                    $"Excluding {exclude.Length} asset(s) from legacy RELEASES file, because they " +
-                    $"contain an invalid character in the version: {string.Join(", ", exclude.Select(x => x.FileName))}");
-            }
-
-            // We write a legacy RELEASES file to allow older applications to update to velopack
-#pragma warning disable CS0618 // Type or member is obsolete
-            var name = CoreUtil.GetReleasesFileName(kvp.Key);
-            var path = Path.Combine(outputDir, name);
-
-            ReleaseEntry.WriteReleaseFile(
-                kvp.Value
-                    .Except(exclude)
-                    .Select(ReleaseEntry.FromVelopackAsset)
-                    .Where(entry => !entry.IsDelta),
-                path);
-#pragma warning restore CS0618 // Type or member is obsolete
-
             var indexPath = Path.Combine(outputDir, CoreUtil.GetVeloReleaseIndexName(kvp.Key));
             var feed = new VelopackAssetFeed() {
                 Assets = kvp.Value.OrderByDescending(v => v.Version).ThenBy(v => v.Type).ToArray(),
@@ -146,88 +121,4 @@ public class ReleaseEntryHelper
     {
         return SimpleJson.SerializeObject(feed);
     }
-
-    public static string GetLegacyMigrationReleaseFeedString(VelopackAssetFeed feed)
-    {
-        var newestRelease = feed.Assets
-            .OrderByDescending(f => f.Version)
-            .Where(f => f.Type == VelopackAssetType.Full)
-            .FirstOrDefault();
-
-        var ms = new MemoryStream();
-#pragma warning disable CS0618 // Type or member is obsolete
-        ReleaseEntry.WriteReleaseFile([ReleaseEntry.FromVelopackAsset(newestRelease)], ms);
-#pragma warning restore CS0618 // Type or member is obsolete
-
-        return Encoding.UTF8.GetString(ms.ToArray());
-    }
-
-    public enum AssetsMode
-    {
-        AllPackages,
-        OnlyLatest,
-    }
-
-    //public class AssetUploadInfo
-    //{
-    //    public List<FileInfo> Files { get; } = new List<FileInfo>();
-
-    //    public List<ReleaseEntry> Releases { get; } = new List<ReleaseEntry>();
-    //}
-
-    //public static AssetUploadInfo GetUploadAssets(AssetsMode mode, string channel, string releasesDir)
-    //{
-    //    var ret = new AssetUploadInfo();
-    //    var os = VelopackRuntimeInfo.SystemOs;
-    //    channel ??= GetDefaultChannel(os);
-    //    var suffix = GetPkgSuffix(os, channel);
-
-    //    if (!_releases.ContainsKey(channel))
-    //        throw new UserInfoException("No releases found for channel: " + channel);
-
-    //    ret.ReleasesFileName = Utility.GetReleasesFileName(channel);
-    //    var relPath = GetReleasePath(channel);
-    //    if (!File.Exists(relPath))
-    //        throw new UserInfoException($"Could not find RELEASES file for channel {channel} at {relPath}");
-
-    //    ReleaseEntry latest = GetLatestFullRelease(channel);
-    //    if (latest == null) {
-    //        throw new UserInfoException("No full releases found for channel: " + channel);
-    //    } else {
-    //        _logger.Info("Latest local release: " + latest.OriginalFilename);
-    //    }
-
-    //    foreach (var rel in Directory.EnumerateFiles(_outputDir, "*.nupkg")) {
-    //        var entry = _releases[channel].FirstOrDefault(x => Path.GetFileName(rel).Equals(x.OriginalFilename, StringComparison.OrdinalIgnoreCase));
-    //        if (entry != null) {
-    //            if (mode != AssetsMode.OnlyLatest || latest.Version == entry.Version) {
-    //                _logger.Info($"Discovered asset: {rel}");
-    //                ret.Files.Add(new FileInfo(rel));
-    //                ret.Releases.Add(entry);
-    //            }
-    //        }
-    //    }
-
-    //    foreach (var rel in Directory.EnumerateFiles(_outputDir, $"*{suffix}-Portable.zip")) {
-    //        _logger.Info($"Discovered asset: {rel}");
-    //        ret.Files.Add(new FileInfo(rel));
-    //    }
-
-    //    foreach (var rel in Directory.EnumerateFiles(_outputDir, $"*{suffix}.AppImage")) {
-    //        _logger.Info($"Discovered asset: {rel}");
-    //        ret.Files.Add(new FileInfo(rel));
-    //    }
-
-    //    foreach (var rel in Directory.EnumerateFiles(_outputDir, $"*{suffix}-Setup.exe")) {
-    //        _logger.Info($"Discovered asset: {rel}");
-    //        ret.Files.Add(new FileInfo(rel));
-    //    }
-
-    //    foreach (var rel in Directory.EnumerateFiles(_outputDir, $"*{suffix}-Setup.pkg")) {
-    //        _logger.Info($"Discovered asset: {rel}");
-    //        ret.Files.Add(new FileInfo(rel));
-    //    }
-
-    //    return ret;
-    //}
 }

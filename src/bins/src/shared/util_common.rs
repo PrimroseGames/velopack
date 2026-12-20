@@ -62,6 +62,28 @@ pub fn is_error_permission_denied(e: &anyhow::Error) -> bool {
     false
 }
 
+/// Bytes the current user may still write to the volume holding `path`, which must exist; None if it cannot be read.
+#[cfg(windows)]
+pub fn available_space(path: &Path) -> Option<u64> {
+    let wide = velopack::wide_strings::string_to_wide(path);
+    let mut free: u64 = 0;
+    unsafe { ::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_pcwstr(), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+/// Bytes the current user may still write to the volume holding `path`, which must exist; None if it cannot be read.
+#[cfg(unix)]
+pub fn available_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
 /// Returns true if the directory does not exist, is marked dead, or is effectively empty: it holds nothing but a
 /// leftover `Update.exe` and/or `.dead` marker (e.g. the uninstaller exited before its self-delete was scheduled).
 pub fn is_dir_empty<P: AsRef<Path>>(path: P) -> bool {

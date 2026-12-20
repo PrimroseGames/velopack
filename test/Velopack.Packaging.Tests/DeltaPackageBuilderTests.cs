@@ -52,7 +52,7 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
     private static string WriteFullPackage(string dir, string version, Dictionary<string, byte[]> files, bool withManifest = true)
     {
         var app = Path.Combine(dir, "app-" + version);
-        files = new Dictionary<string, byte[]>(files) { ["sq.version"] = Encoding.UTF8.GetBytes(Nuspec(version)) };
+        files = new Dictionary<string, byte[]>(files) { ["pkg.version"] = Encoding.UTF8.GetBytes(Nuspec(version)) };
         WriteTree(app, files);
 
         var entries = new List<ZstdZipEntry> {
@@ -73,11 +73,11 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
     {
         var big = RandomBytes(2 << 20, 1);
         var nested = RandomBytes(600_000, 2);
-        var squirrel = RandomBytes(400_000, 3);
+        var updater = RandomBytes(400_000, 3);
         var unchanged = RandomBytes(200_000, 4);
 
         var baseFiles = new Dictionary<string, byte[]> {
-            ["Squirrel.exe"] = squirrel,
+            ["Update.exe"] = updater,
             ["unchanged.bin"] = unchanged,
             ["empty.bin"] = [],
             ["removed.txt"] = Encoding.UTF8.GetBytes("only in the base"),
@@ -88,7 +88,7 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
 
         var newFiles = new Dictionary<string, byte[]> {
             // a small edit a patch would win on, but Squirrel.exe is never patched
-            ["Squirrel.exe"] = WithChangedRegion(squirrel, 1000, 64, 10),
+            ["Update.exe"] = WithChangedRegion(updater, 1000, 64, 10),
             ["unchanged.bin"] = unchanged,
             ["empty.bin"] = [],
             ["added.bin"] = RandomBytes(50_000, 11),
@@ -148,19 +148,19 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
                 Id + ".nuspec",
                 "[Content_Types].xml",
                 "_rels/.rels",
-                "lib/app/Squirrel.exe",
+                "lib/app/Update.exe",
                 "lib/app/added.bin",
                 "lib/app/small.txt",
-                "lib/app/sq.delta",
-                "lib/app/sq.version",
+                "lib/app/pkg.delta",
+                "lib/app/pkg.version",
                 "patch/big.bin",
                 "patch/nested/dir/changed.dat",
-                SqManifest.EntryName,
+                FileManifest.EntryName,
             }.Order(StringComparer.Ordinal),
             names.Order(StringComparer.Ordinal));
 
         // ordinal order, the manifest last
-        Assert.Equal(SqManifest.EntryName, names[^1]);
+        Assert.Equal(FileManifest.EntryName, names[^1]);
         Assert.Equal(names[..^1].Order(StringComparer.Ordinal), names[..^1]);
 
         // whole entries and package parts are the new package's compressed bytes, unchanged
@@ -174,19 +174,19 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
         }
 
         var byName = delta.ToDictionary(e => e.Name);
-        Assert.Equal(ZstdZip.MethodDeflate, byName["lib/app/sq.version"].Method);
-        Assert.Equal(ZstdZip.MethodDeflate, byName["lib/app/Squirrel.exe"].Method);
-        Assert.Equal(ZstdZip.MethodDeflate, byName[SqManifest.EntryName].Method);
+        Assert.Equal(ZstdZip.MethodDeflate, byName["lib/app/pkg.version"].Method);
+        Assert.Equal(ZstdZip.MethodDeflate, byName["lib/app/Update.exe"].Method);
+        Assert.Equal(ZstdZip.MethodDeflate, byName[FileManifest.EntryName].Method);
 
         // the manifest is the new package's, byte for byte
-        var newManifest = SqManifest.ReadFromPackage(newPkg)!;
-        Assert.Equal(newManifest.Bytes, SqManifest.ReadFromPackage(deltaPkg)!.Bytes);
+        var newManifest = FileManifest.ReadFromPackage(newPkg)!;
+        Assert.Equal(newManifest.Bytes, FileManifest.ReadFromPackage(deltaPkg)!.Bytes);
 
         // sq.delta names the base manifest
-        var baseManifest = SqManifest.ReadFromPackage(basePkg)!;
-        var sqDelta = byName[ZstdZip.DeltaEntryName];
-        Assert.Equal(ZstdZip.MethodDeflate, sqDelta.Method);
-        Assert.Equal(Encoding.UTF8.GetBytes($"sqdelta 1\nbase\t{baseManifest.Sha256}\n"), ReadDecoded(deltaPkg, sqDelta));
+        var baseManifest = FileManifest.ReadFromPackage(basePkg)!;
+        var deltaHeader = byName[ZstdZip.DeltaEntryName];
+        Assert.Equal(ZstdZip.MethodDeflate, deltaHeader.Method);
+        Assert.Equal(Encoding.UTF8.GetBytes($"pkgdelta 1\nbase\t{baseManifest.Sha256}\n"), ReadDecoded(deltaPkg, deltaHeader));
         Assert.Equal(Sha256Hex(baseManifest.Bytes), baseManifest.Sha256);
 
         // patches are stored, smaller than the whole entry, and rebuild the new file from the base one
@@ -221,11 +221,11 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
         var withManifestDir = Directory.CreateDirectory(Path.Combine(temp, "with")).FullName;
         var withManifest = WriteFullPackage(withManifestDir, "1.0.0", baseFiles);
         var legacyTree = Path.Combine(temp, "legacy");
-        WriteTree(Path.Combine(legacyTree, "lib", "app"), new Dictionary<string, byte[]>(baseFiles) { ["sq.version"] = Encoding.UTF8.GetBytes(Nuspec("1.0.0")) });
+        WriteTree(Path.Combine(legacyTree, "lib", "app"), new Dictionary<string, byte[]>(baseFiles) { ["pkg.version"] = Encoding.UTF8.GetBytes(Nuspec("1.0.0")) });
         File.WriteAllText(Path.Combine(legacyTree, Id + ".nuspec"), Nuspec("1.0.0"));
         var basePkg = Path.Combine(temp, $"{Id}-1.0.0-full.nupkg");
         ZipFile.CreateFromDirectory(legacyTree, basePkg);
-        Assert.Null(SqManifest.ReadFromPackage(basePkg));
+        Assert.Null(FileManifest.ReadFromPackage(basePkg));
 
         var newPkg = WriteFullPackage(temp, "2.0.0", newFiles);
         var deltaPkg = Path.Combine(temp, $"{Id}-2.0.0-delta.nupkg");
@@ -237,12 +237,12 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
         Assert.Equal(1, stats.Removed);
 
         // the derived manifest is the one the base would have carried
-        var derived = SqManifest.DeriveFromPackage(basePkg);
-        Assert.Equal(SqManifest.ReadFromPackage(withManifest)!.Bytes, derived.Bytes);
+        var derived = FileManifest.DeriveFromPackage(basePkg);
+        Assert.Equal(FileManifest.ReadFromPackage(withManifest)!.Bytes, derived.Bytes);
 
         var delta = ZstdZipReader.ReadCentralDirectory(deltaPkg).ToDictionary(e => e.Name);
         Assert.Equal(
-            Encoding.UTF8.GetBytes($"sqdelta 1\nbase\t{derived.Sha256}\n"),
+            Encoding.UTF8.GetBytes($"pkgdelta 1\nbase\t{derived.Sha256}\n"),
             ReadDecoded(deltaPkg, delta[ZstdZip.DeltaEntryName]));
         Assert.Contains("patch/big.bin", delta.Keys);
     }
@@ -280,6 +280,6 @@ public class DeltaPackageBuilderTests(ITestOutputHelper output)
         Assert.Equal(0, stats.New);
         Assert.Equal(0, stats.Removed);
         var names = ZstdZipReader.ReadCentralDirectory(deltaPkg).Select(e => e.Name).Where(n => n.StartsWith("lib/") || n.StartsWith("patch/"));
-        Assert.Equal(new[] { "lib/app/sq.delta", "lib/app/sq.version", SqManifest.EntryName }, names);
+        Assert.Equal(new[] { "lib/app/pkg.delta", "lib/app/pkg.version", FileManifest.EntryName }, names);
     }
 }

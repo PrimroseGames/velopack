@@ -391,7 +391,7 @@ public class UpdateManagerTests
         Assert.False(info.IsDowngrade);
         Assert.NotNull(info);
         Assert.True(new SemanticVersion(1, 2, 0) == info.TargetFullRelease.Version);
-        Assert.Equal(2, info.DeltasToTarget.Count());
+        Assert.Equal(VelopackRuntimeInfo.IsWindows ? 2 : 0, info.DeltasToTarget.Count());
     }
 
     [Fact]
@@ -402,7 +402,7 @@ public class UpdateManagerTests
 
         using var logger = _output.BuildLoggerFor<UpdateManagerTests>();
         using var _1 = TempUtil.GetTempDirectory(out var packagesDir);
-        var repo = new FakeFixtureRepository(id, false);
+        var repo = new FakeFixtureRepository(id);
         var source = new SimpleWebSource("http://any.com", repo);
         var locator = new TestVelopackLocator(id, "1.0.0", packagesDir, logger.ToVelopackLogger());
         var um = new UpdateManager(source, null, locator);
@@ -436,7 +436,7 @@ public class UpdateManagerTests
 
         using var logger = _output.BuildLoggerFor<UpdateManagerTests>();
         using var _1 = TempUtil.GetTempDirectory(out var packagesDir);
-        var repo = new FakeFixtureRepository(id, false);
+        var repo = new FakeFixtureRepository(id);
         var source = new SimpleWebSource("http://any.com", repo);
         var locator = new TestVelopackLocator(id, "1.0.0", packagesDir, logger.ToVelopackLogger());
         var um = new UpdateManager(source, null, locator);
@@ -464,24 +464,9 @@ public class UpdateManagerTests
     }
 
     [Fact]
-    public void NoDeltaIfNoBasePackage()
-    {
-        using var logger = _output.BuildLoggerFor<UpdateManagerTests>();
-        using var _1 = TempUtil.GetTempDirectory(out var tempPath);
-        var dl = GetMockDownloaderWith2Delta();
-        var source = new SimpleWebSource("http://any.com", dl);
-        var locator = new TestVelopackLocator("MyCoolApp", "1.0.0", tempPath, logger: logger.ToVelopackLogger());
-        var um = new UpdateManager(source, null, locator);
-        var info = um.CheckForUpdates();
-        Assert.NotNull(info);
-        Assert.False(info.IsDowngrade);
-        Assert.True(new SemanticVersion(1, 2, 0) == info.TargetFullRelease.Version);
-        Assert.Equal(0, info.DeltasToTarget.Count());
-    }
-
-    [Fact]
     public void CheckFromLocalWithDeltaNoLocalPackage()
     {
+        // deltas apply to the installed app, so no local package is needed
         using var logger = _output.BuildLoggerFor<UpdateManagerTests>();
         using var _1 = TempUtil.GetTempDirectory(out var tempPath);
         var dl = GetMockDownloaderWith2Delta();
@@ -492,7 +477,14 @@ public class UpdateManagerTests
         Assert.NotNull(info);
         Assert.False(info.IsDowngrade);
         Assert.True(new SemanticVersion(1, 2, 0) == info.TargetFullRelease.Version);
-        Assert.Equal(0, info.DeltasToTarget.Count());
+        if (VelopackRuntimeInfo.IsWindows) {
+            Assert.Equal(["1.1.0", "1.2.0"], info.DeltasToTarget.Select(d => d.Version.ToString()));
+            Assert.Equal("MyCoolApp-1.0.0.nupkg", info.BaseRelease?.FileName);
+        } else {
+            Assert.Empty(info.DeltasToTarget);
+            Assert.Null(info.BaseRelease);
+        }
+        Assert.Contains("localVersion=1.0.0", dl.LastUrl);
     }
 
     [Fact(Skip = "Consumes API Quota")]
@@ -583,7 +575,7 @@ public class UpdateManagerTests
     {
         using var logger = _output.BuildLoggerFor<UpdateManagerTests>();
         using var _1 = TempUtil.GetTempDirectory(out var packagesDir);
-        var repo = new FakeFixtureRepository(id, false);
+        var repo = new FakeFixtureRepository(id);
         var source = new SimpleWebSource("http://any.com", repo);
         var locator = new TestVelopackLocator(id, "1.0.0", packagesDir, logger.ToVelopackLogger());
         var um = new UpdateManager(source, null, locator);
@@ -598,49 +590,5 @@ public class UpdateManagerTests
         var target = Path.Combine(packagesDir, $"{id}-{version}-full.nupkg");
         Assert.True(File.Exists(target));
         await um.VerifyPackageChecksumAsync(info.TargetFullRelease);
-    }
-
-    [Theory]
-    [InlineData("Clowd", "3.4.287", "3.4.293")]
-    //[InlineData("slack", "1.1.8", "1.2.2")]
-    public async Task DownloadsDeltasAndCreatesFullVersion(string id, string fromVersion, string toVersion)
-    {
-        Assert.SkipWhen(VelopackRuntimeInfo.IsLinux, "Not supported on Linux");
-        using var logger = _output.BuildLoggerFor<UpdateManagerTests>();
-        using var _1 = TempUtil.GetTempDirectory(out var packagesDir);
-        using var _2 = TempUtil.GetTempDirectory(out var rootDir);
-        var repo = new FakeFixtureRepository(id, true);
-        var source = new SimpleWebSource("http://any.com", repo);
-
-        var feed = await source.GetReleaseFeed(logger.ToVelopackLogger(), id, VelopackRuntimeInfo.SystemOs.GetOsShortName());
-        var basePkg = feed.Assets
-            .Where(x => x.Type == VelopackAssetType.Full)
-            .Single(x => x.Version == SemanticVersion.Parse(fromVersion));
-        var basePkgFixturePath = PathHelper.GetFixture(basePkg.FileName);
-        var basePkgPath = Path.Combine(packagesDir, basePkg.FileName);
-        File.Copy(basePkgFixturePath, basePkgPath);
-
-        var updateExe = PathHelper.CopyUpdateTo(packagesDir);
-        Chmod.ChmodFileAsExecutable(updateExe);
-        var locator = new TestVelopackLocator(
-            id,
-            fromVersion,
-            packagesDir,
-            null,
-            rootDir,
-            updateExe,
-            null,
-            logger.ToVelopackLogger());
-        var um = new UpdateManager(source, null, locator);
-
-        var info = await um.CheckForUpdatesAsync();
-        Assert.NotNull(info);
-        Assert.True(SemanticVersion.Parse(toVersion) == info.TargetFullRelease.Version);
-        Assert.Equal(4, info.DeltasToTarget.Count());
-        Assert.NotNull(info.BaseRelease);
-
-        await um.DownloadUpdatesAsync(info);
-        var target = Path.Combine(packagesDir, $"{id}-{toVersion}-full.nupkg");
-        Assert.True(File.Exists(target));
     }
 }

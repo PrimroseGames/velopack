@@ -114,14 +114,14 @@ public static class ZstdZip
     internal const ushort MethodZstd = 93;
 
     /// <summary>Delta package entry describing the patches, lib/app/sq.delta.</summary>
-    public const string DeltaEntryName = "lib/app/sq.delta";
+    public const string DeltaEntryName = "lib/app/pkg.delta";
 
     /// <summary>True if the entry must be Deflate so that System.IO.Compression can read it.</summary>
     public static bool RequiresDeflate(string entryName) =>
         !entryName.StartsWith("lib/", StringComparison.Ordinal)
-        || entryName == "lib/app/Squirrel.exe"
+        || entryName == CoreUtil.UpdaterEntryName
         || entryName == "lib/app/" + CoreUtil.SpecVersionFileName
-        || entryName == SqManifest.EntryName
+        || entryName == FileManifest.EntryName
         || entryName == DeltaEntryName;
 
     /// <summary>Writes the entries, in the order given, to a new zip at <paramref name="outputFile"/>.</summary>
@@ -144,8 +144,8 @@ public static class ZstdZip
     public static void WritePackage(string outputFile, IReadOnlyList<ZstdZipEntry> entries, ZstdZipWriterOptions? options = null,
         Action<int>? progress = null, IVelopackLogger? logger = null, CancellationToken cancelToken = default)
     {
-        if (entries.Any(e => e.Name == SqManifest.EntryName)) {
-            throw new ArgumentException($"'{SqManifest.EntryName}' is written by the packager and must not be given as an entry.", nameof(entries));
+        if (entries.Any(e => e.Name == FileManifest.EntryName)) {
+            throw new ArgumentException($"'{FileManifest.EntryName}' is written by the packager and must not be given as an entry.", nameof(entries));
         }
 
         if (entries.Any(e => e.RawSource != null)) throw new ArgumentException("A full package is written from files and bytes only.", nameof(entries));

@@ -50,8 +50,8 @@ pub fn install(pkg: &mut BundleZip, install_to: Option<&PathBuf>, start_args: Op
     info!("Installation Directory: {:?}", root_path);
 
     // do we have enough disk space?
-    let (compressed_size, extracted_size) = pkg.calculate_size();
-    let required_space = compressed_size + extracted_size + (50 * 1000 * 1000); // archive + velopack overhead
+    let (_, extracted_size) = pkg.calculate_size();
+    let required_space = extracted_size + (50 * 1000 * 1000); // app files + velopack overhead
 
     let mut free_space: u64 = 0;
     let root_pcwstr = string_to_wide(&root_path);
@@ -199,22 +199,17 @@ fn install_impl(
     let updater_path = locator.get_update_path();
     let packages_path = locator.get_packages_dir();
     let current_path = locator.get_current_bin_dir();
-    let nupkg_path = locator.get_ideal_local_nupkg_path(None, None);
     let main_exe_path = locator.get_main_exe_path();
 
     info!("Extracting Update.exe...");
     let _ = pkg
-        .extract_zip_predicate_to_path(|name| name.ends_with("Squirrel.exe"), updater_path)
+        .extract_zip_predicate_to_path(|name| name == velopack::file_manifest::UPDATER_ENTRY_NAME, updater_path)
         .map_err(|_| SetupError::UpdateExeMissing {
             app_title: locator.get_manifest_title(),
         })?;
 
     let _ = pkg.extract_stubs_to_dir(locator.get_root_dir());
-    let _ = tx.send(5);
-
-    info!("Copying nupkg to packages directory...");
     shared::retry_io(|| fs::create_dir_all(&packages_path))?;
-    pkg.copy_bundle_to_file(&nupkg_path)?;
     let _ = tx.send(10);
 
     pkg.extract_lib_contents_to_path(&current_path, |p| {

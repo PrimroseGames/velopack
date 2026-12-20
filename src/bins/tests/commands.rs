@@ -47,7 +47,7 @@ pub fn test_install_apply_uninstall() {
 
     assert!(tmp_buf.join("Update.exe").exists());
     assert!(tmp_buf.join("current").join("AvaloniaCrossPlat.exe").exists());
-    assert!(tmp_buf.join("current").join("sq.version").exists());
+    assert!(tmp_buf.join("current").join("pkg.version").exists());
 
     let locator = auto_locate_app_manifest(LocationContext::FromSpecifiedRootDir(tmp_buf.clone(), None)).unwrap();
     assert_eq!(app_id, locator.get_manifest_id());
@@ -161,7 +161,7 @@ pub fn test_install_channel_override_patches_manifest() {
     commands::install(&mut tmp_zip, Some(&tmp_buf), None, Some("beta")).unwrap();
     remove_avalonia_shortcut();
 
-    let manifest = fs::read_to_string(tmp_buf.join("current").join("sq.version")).unwrap();
+    let manifest = fs::read_to_string(tmp_buf.join("current").join("pkg.version")).unwrap();
     assert!(manifest.contains("<channel>beta</channel>"));
     assert!(!manifest.contains("win-stable"));
 
@@ -186,39 +186,8 @@ pub fn test_install_channel_override_without_channel_element_is_non_fatal() {
     remove_avalonia_shortcut();
 
     assert!(tmp_buf.join("current").join("AvaloniaCrossPlat.exe").exists());
-    let manifest = fs::read_to_string(tmp_buf.join("current").join("sq.version")).unwrap();
+    let manifest = fs::read_to_string(tmp_buf.join("current").join("pkg.version")).unwrap();
     assert!(!manifest.contains("<channel>"));
-}
-
-#[test]
-pub fn test_patch_apply() {
-    dialogs::set_silent(true);
-    let fixtures = find_fixtures();
-
-    let old_file = fixtures.join("obs29.1.2.dll");
-    let new_file = fixtures.join("obs30.0.2.dll");
-    let p1 = fixtures.join("obs-size.patch");
-    let p2 = fixtures.join("obs-speed.patch");
-
-    fn get_sha1(file: &PathBuf) -> String {
-        let file_bytes = fs::read(file).unwrap();
-        let mut sha1 = sha1_smol::Sha1::new();
-        sha1.update(&file_bytes);
-        sha1.digest().to_string()
-    }
-
-    let expected_sha1 = get_sha1(&new_file);
-    let tmp_file = Path::new("temp.patch").to_path_buf();
-
-    velopack_bins::commands::zstd_patch_single(&old_file, &p1, &tmp_file).unwrap();
-    let tmp_sha1 = get_sha1(&tmp_file);
-    fs::remove_file(&tmp_file).unwrap();
-    assert_eq!(expected_sha1, tmp_sha1);
-
-    velopack_bins::commands::zstd_patch_single(&old_file, &p2, &tmp_file).unwrap();
-    let tmp_sha1 = get_sha1(&tmp_file);
-    fs::remove_file(&tmp_file).unwrap();
-    assert_eq!(expected_sha1, tmp_sha1);
 }
 
 #[cfg(target_os = "windows")]
@@ -300,34 +269,131 @@ pub fn test_apply_locked_dir_does_not_delete_package() {
     assert!(update_pkg.exists(), "Valid package should be preserved when install phase fails");
 }
 
+/// Builds `<packages>/<name>.staged` from a full package: `app` holds its files, `root` an updater and a stub.
+#[cfg(target_os = "windows")]
+fn stage_from_package(nupkg: &Path, staged: &Path) {
+    let bundle = load_bundle_from_file(nupkg).unwrap();
+    let app = staged.join(velopack::locator::STAGED_APP_DIR);
+    let root = staged.join(velopack::locator::STAGED_ROOT_DIR);
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    bundle.extract_lib_contents_to_path(&app, |_| {}).unwrap();
+    fs::write(root.join("AvaloniaCrossPlat.exe"), "staged stub").unwrap();
+    fs::write(root.join("Update.exe"), "staged updater").unwrap();
+}
+
+#[cfg(target_os = "windows")]
 #[test]
-pub fn test_delta_apply_legacy() {
+#[serial_test::file_serial(shortcuts)]
+pub fn test_install_apply_staged_uninstall() {
+    use velopack_bins::windows::known_path;
+
     dialogs::set_silent(true);
     let fixtures = find_fixtures();
-    let base = fixtures.join("Clowd-3.4.287-full.nupkg");
-    let d1 = fixtures.join("Clowd-3.4.288-delta.nupkg");
-    let d2 = fixtures.join("Clowd-3.4.291-delta.nupkg");
-    let d3 = fixtures.join("Clowd-3.4.292-delta.nupkg");
-    let d4 = fixtures.join("Clowd-3.4.293-delta.nupkg");
 
-    let deltas = vec![&d1, &d2, &d3, &d4];
+    let start_menu = PathBuf::from(known_path::get_start_menu().unwrap());
+    let desktop = PathBuf::from(known_path::get_user_desktop().unwrap());
+    let lnk_start_1 = start_menu.join("AvaloniaCrossPlat.lnk");
+    let lnk_start_2 = start_menu.join("AvaloniaCross Updated.lnk");
+    let lnk_desktop_2 = desktop.join("AvaloniaCross Updated.lnk");
 
     let tmp_dir = tempdir().unwrap();
-    let temp_output = tmp_dir.path().join("Clowd-3.4.293-full.nupkg");
-    commands::delta(&base, deltas, tmp_dir.path(), &temp_output).unwrap();
+    let tmp_buf = tmp_dir.path().to_path_buf();
+    let mut tmp_zip = load_bundle_from_file(fixtures.join("AvaloniaCrossPlat-1.0.11-win-full.nupkg")).unwrap();
+    commands::install(&mut tmp_zip, Some(&tmp_buf), None, None).unwrap();
+    assert!(lnk_start_1.exists());
+    assert!(!tmp_buf.join("packages").join("AvaloniaCrossPlat-1.0.11-win-full.nupkg").exists());
 
-    let mut bundle = load_bundle_from_file(temp_output).unwrap();
-    let manifest = bundle.read_manifest().unwrap();
+    let staged = tmp_buf.join("packages").join("AvaloniaCrossPlat-1.0.15-win-full.staged");
+    stage_from_package(&fixtures.join("AvaloniaCrossPlat-1.0.15-win-full.nupkg"), &staged);
+    fs::create_dir_all(tmp_buf.join("packages").join("AvaloniaCrossPlat-1.0.16-win-full.staged.partial")).unwrap();
 
-    assert_eq!(manifest.id, "Clowd");
-    assert_eq!(manifest.version, semver::Version::parse("3.4.293").unwrap());
+    // no --package: the staged folder is the newest update in the packages dir
+    let locator = auto_locate_app_manifest(LocationContext::FromSpecifiedRootDir(tmp_buf.clone(), None)).unwrap();
+    commands::apply(&locator, false, shared::OperationWait::NoWait, None, None, commands::HookRunMode::None).unwrap();
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let extract_dir = tmp_dir.path().join("_extracted");
-        bundle.extract_lib_contents_to_path(&extract_dir, |_| {}).unwrap();
+    let locator = auto_locate_app_manifest(LocationContext::FromSpecifiedRootDir(tmp_buf.clone(), None)).unwrap();
+    assert_eq!(semver::Version::parse("1.0.15").unwrap(), locator.get_manifest_version());
+    assert!(tmp_buf.join("current").join("AvaloniaCrossPlat.exe").exists());
+    assert_eq!(fs::read_to_string(tmp_buf.join("AvaloniaCrossPlat.exe")).unwrap(), "staged stub");
+    assert_ne!(fs::read(tmp_buf.join("Update.exe")).unwrap(), b"staged updater");
+    assert!(!staged.exists(), "the applied staged folder is removed");
+    assert!(!lnk_start_1.exists());
+    assert!(lnk_start_2.exists());
+    assert!(lnk_desktop_2.exists());
 
-        let extracted = extract_dir.join("Clowd.dll");
-        assert!(extracted.exists());
-    }
+    commands::uninstall(&locator, false).unwrap();
+    assert!(!tmp_buf.join("current").exists());
+    assert!(!lnk_start_2.exists());
+    assert!(!lnk_desktop_2.exists());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[serial_test::file_serial(shortcuts)]
+pub fn test_apply_staged_locked_dir_keeps_staged_folder() {
+    dialogs::set_silent(true);
+    let fixtures = find_fixtures();
+
+    let tmp_dir = tempdir().unwrap();
+    let tmp_buf = tmp_dir.path().to_path_buf();
+    let mut tmp_zip = load_bundle_from_file(fixtures.join("AvaloniaCrossPlat-1.0.11-win-full.nupkg")).unwrap();
+    commands::install(&mut tmp_zip, Some(&tmp_buf), None, None).unwrap();
+    remove_avalonia_shortcut();
+
+    let staged = tmp_buf.join("packages").join("AvaloniaCrossPlat-1.0.15-win-full.staged");
+    stage_from_package(&fixtures.join("AvaloniaCrossPlat-1.0.15-win-full.nupkg"), &staged);
+
+    let locator = auto_locate_app_manifest(LocationContext::FromSpecifiedRootDir(tmp_buf.clone(), None)).unwrap();
+    let handle = fs::File::open(tmp_buf.join("current").join("AvaloniaCrossPlat.exe")).unwrap();
+    let result = commands::apply(
+        &locator,
+        false,
+        shared::OperationWait::NoWait,
+        Some(&staged),
+        None,
+        commands::HookRunMode::None,
+    );
+    drop(handle);
+    assert!(result.is_err(), "apply should fail while the current dir is locked");
+
+    let locator = auto_locate_app_manifest(LocationContext::FromSpecifiedRootDir(tmp_buf.clone(), None)).unwrap();
+    assert_eq!(semver::Version::parse("1.0.11").unwrap(), locator.get_manifest_version());
+    assert!(
+        staged.join(velopack::locator::STAGED_APP_DIR).join("pkg.version").exists(),
+        "the staged update can be applied again"
+    );
+    assert!(staged.join(velopack::locator::STAGED_ROOT_DIR).join("AvaloniaCrossPlat.exe").exists());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[serial_test::file_serial(shortcuts)]
+pub fn test_apply_unreadable_staged_folder_is_deleted() {
+    dialogs::set_silent(true);
+    let fixtures = find_fixtures();
+
+    let tmp_dir = tempdir().unwrap();
+    let tmp_buf = tmp_dir.path().to_path_buf();
+    let mut tmp_zip = load_bundle_from_file(fixtures.join("AvaloniaCrossPlat-1.0.11-win-full.nupkg")).unwrap();
+    commands::install(&mut tmp_zip, Some(&tmp_buf), None, None).unwrap();
+    remove_avalonia_shortcut();
+
+    let staged = tmp_buf.join("packages").join("AvaloniaCrossPlat-1.0.15-win-full.staged");
+    let app = staged.join(velopack::locator::STAGED_APP_DIR);
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("pkg.version"), "not a manifest").unwrap();
+
+    let locator = auto_locate_app_manifest(LocationContext::FromSpecifiedRootDir(tmp_buf.clone(), None)).unwrap();
+    let result = commands::apply(
+        &locator,
+        false,
+        shared::OperationWait::NoWait,
+        Some(&staged),
+        None,
+        commands::HookRunMode::None,
+    );
+    assert!(result.is_err());
+    assert!(!staged.exists(), "an unreadable staged folder is deleted so it is not tried again");
+    assert!(tmp_buf.join("current").join("AvaloniaCrossPlat.exe").exists());
 }

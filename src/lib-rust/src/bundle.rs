@@ -30,9 +30,6 @@ impl<T: Read + Seek> ReadSeek for T {}
 #[derive(Clone)]
 pub struct BundleZip<'a> {
     zip: Rc<RefCell<ZipArchive<Box<dyn ReadSeek + 'a>>>>,
-    zip_from_file: bool,
-    zip_range: Option<&'a [u8]>,
-    file_path: Option<PathBuf>,
     manifest: Option<Manifest>,
 }
 
@@ -44,9 +41,6 @@ pub fn load_bundle_from_file<'a, P: AsRef<Path>>(file_name: P) -> Result<BundleZ
     let zip = ZipArchive::new(cursor)?;
     Ok(BundleZip {
         zip: Rc::new(RefCell::new(zip)),
-        zip_from_file: true,
-        file_path: Some(file_name.to_owned()),
-        zip_range: None,
         manifest: None,
     })
 }
@@ -57,25 +51,12 @@ pub fn load_bundle_from_memory<'a>(zip_range: &'a [u8]) -> Result<BundleZip<'a>,
     let zip = ZipArchive::new(cursor)?;
     Ok(BundleZip {
         zip: Rc::new(RefCell::new(zip)),
-        zip_from_file: false,
-        zip_range: Some(zip_range),
-        file_path: None,
         manifest: None,
     })
 }
 
 #[allow(dead_code)]
 impl BundleZip<'_> {
-    pub fn copy_bundle_to_file<T: AsRef<Path>>(&self, output_file_path: T) -> Result<(), Error> {
-        let nupkg_path = output_file_path.as_ref();
-        if self.zip_from_file {
-            misc::retry_io(|| fs::copy(self.file_path.clone().unwrap(), nupkg_path))?;
-        } else {
-            misc::retry_io(|| fs::write(nupkg_path, self.zip_range.unwrap()))?;
-        }
-        Ok(())
-    }
-
     pub fn calculate_size(&self) -> (u64, u64) {
         let mut total_uncompressed_size = 0u64;
         let mut total_compressed_size = 0u64;
@@ -293,13 +274,13 @@ impl BundleZip<'_> {
         let re = Regex::new(r"lib[\\\/][^\\\/]*[\\\/]").unwrap();
         let stub_regex = Regex::new("_ExecutionStub.exe$").unwrap();
         let symlink_regex = Regex::new(".__symlink$").unwrap();
-        let updater_idx = self.find_zip_file(|name| name.ends_with("Squirrel.exe"));
+        let updater_idx = self.find_zip_file(|name| name == crate::file_manifest::UPDATER_ENTRY_NAME);
 
         // for legacy support, we still extract the nuspec file to the current dir.
         // in newer versions, the nuspec is in the current dir in the package itself.
         #[cfg(target_os = "windows")]
         {
-            let nuspec_path = current_path.join("sq.version");
+            let nuspec_path = current_path.join(crate::file_manifest::VERSION_FILE_NAME);
             // Only a missing .nuspec is an invalid package. Any other failure here
             // is a write error on disk (a locked or denied `sq.version`, typically a
             // filesystem filter / antivirus rule), which must surface as itself so

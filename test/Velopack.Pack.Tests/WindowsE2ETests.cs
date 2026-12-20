@@ -373,6 +373,14 @@ public class WindowsUpdateTests
         // apply should fail if there's not an update downloaded
         run(["apply", releaseDir], exitCode: -1);
         run(["download", releaseDir]);
+
+        // the deltas are staged as the new app folder; no full package is rebuilt or kept
+        var stagedDir = Path.Combine(packagesPath, $"{id}-3.0.0-full.staged");
+        Assert.True(File.Exists(Path.Combine(stagedDir, "app", "pkg.version")), "no staged update at " + stagedDir);
+        Assert.True(File.Exists(Path.Combine(stagedDir, "app", "pkg.manifest")));
+        Assert.Empty(Directory.GetFiles(packagesPath, "*.nupkg"));
+        Assert.Empty(Directory.GetFileSystemEntries(packagesPath, "*.partial"));
+
         run(["apply", releaseDir], exitCode: null);
         logger.Info($"TEST ({variant}): v3 applied");
 
@@ -380,6 +388,7 @@ public class WindowsUpdateTests
         TestHelper.WaitUntil(() => {
             var chk3version = run(["version"]);
             Assert.EndsWith(Environment.NewLine + "3.0.0", chk3version);
+            Assert.False(Directory.Exists(stagedDir));
         }, pollDelayMs: 1000);
         var chk3test = run(["test"]);
         Assert.EndsWith(Environment.NewLine + "version 3 test", chk3test);
@@ -404,161 +413,5 @@ public class WindowsUpdateTests
         var updatePath = Path.Combine(installDir, "Update.exe");
         WindowsTestHelper.RunNoCoverage(updatePath, ["--silent", "--uninstall"], Environment.CurrentDirectory, logger);
         logger.Info($"TEST ({variant}): uninstalled / complete");
-    }
-}
-
-// Migration from legacy Squirrel/Clowd/old-Velopack installs.
-[SupportedOSPlatform("windows")]
-public class WindowsLegacyMigrationTests
-{
-    private readonly ITestOutputHelper _output;
-
-    public WindowsLegacyMigrationTests(ITestOutputHelper output)
-    {
-        _output = output;
-    }
-
-    [Theory]
-    [InlineData("LegacyTestApp-ClowdV2-Setup.exe", "app-1.0.0")]
-    [InlineData("LegacyTestApp-SquirrelWinV2-Setup.exe", "app-1.0.0")]
-    public async Task LegacyAppCanMigrateUsingCli(string fixture, string origDirName)
-    {
-        Assert.SkipUnless(VelopackRuntimeInfo.IsWindows, "Windows only");
-        using var logger = _output.BuildLoggerFor<WindowsPackTests>();
-
-        var rootDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LegacyTestApp");
-        if (Directory.Exists(rootDir)) {
-            IoUtil.Retry(() => IoUtil.DeleteFileOrDirectoryHard(rootDir), 10, 1000);
-        }
-
-        var setup = PathHelper.GetFixture(fixture);
-        // The 0.0.84-era setup.exe predates app.manifest declaring asInvoker, so Win11 24H2+ UAC
-        // installer detection would demand elevation for it; RunAsInvoker disables that heuristic
-        // (a no-op for the fixtures that already declare asInvoker).
-        var setupPsi = new ProcessStartInfo(setup) { UseShellExecute = false };
-        setupPsi.Environment["__COMPAT_LAYER"] = "RunAsInvoker";
-        var p = Process.Start(setupPsi);
-        p!.WaitForExit();
-
-        var currentDir = Path.Combine(rootDir, origDirName);
-        var appExe = Path.Combine(currentDir, "LegacyTestApp.exe");
-        var stubExe = Path.Combine(rootDir, "LegacyTestApp.exe");
-        var updateExe = Path.Combine(rootDir, "Update.exe");
-
-        var assertAppExe = appExe;
-        IoUtil.Retry(
-            () => {
-                Assert.True(File.Exists(assertAppExe));
-                Assert.True(File.Exists(updateExe));
-            },
-            retries: 10,
-            retryDelay: 1000);
-
-        using var _1 = TempUtil.GetTempDirectory(out var releaseDir);
-        await WindowsPackTests.PackTestApp("LegacyTestApp", "2.0.0", "hello!", releaseDir, logger, assemblyNameOverride: "LegacyTestApp");
-
-        WindowsTestHelper.RunNoCoverage(updateExe, ["--update", releaseDir], currentDir, logger, exitCode: 0);
-        Thread.Sleep(2000); // update.exe does a self update after
-
-        WindowsTestHelper.RunNoCoverage(stubExe, [], currentDir, logger, exitCode: 0);
-
-        // update.exe performs the migration in a separate process; the "restarted" file (written by
-        // the app when it detects the squirrel restart) is the last observable step, so poll for
-        // the full end state instead of sleeping a fixed amount
-        TestHelper.WaitUntil(
-            () => {
-                if (origDirName != "current") {
-                    Assert.False(Directory.Exists(Path.Combine(rootDir, origDirName)));
-                }
-
-                Assert.True(Directory.Exists(Path.Combine(rootDir, "current")));
-                Assert.True(File.Exists(Path.Combine(rootDir, "current", "LegacyTestApp.exe")));
-                Assert.False(Directory.EnumerateDirectories(rootDir, "app-*").Any());
-                Assert.False(Directory.Exists(Path.Combine(rootDir, "staging")));
-                Assert.True(File.Exists(Path.Combine(rootDir, "restarted")));
-            },
-            timeoutMs: 60_000);
-        currentDir = Path.Combine(rootDir, "current");
-        appExe = Path.Combine(currentDir, "LegacyTestApp.exe");
-
-        string logContents = WindowsTestHelper.ReadFileWithRetry(WindowsTestHelper.GetLogFilePath("LegacyTestApp"), logger);
-        logger.Info("Velopack.log:" + Environment.NewLine + logContents);
-
-        var chk3version = WindowsTestHelper.RunNoCoverage(appExe, ["version"], currentDir, logger);
-        Assert.EndsWith(Environment.NewLine + "2.0.0", chk3version);
-    }
-
-    [Theory]
-    [InlineData("LegacyTestApp-ClowdV2-Setup.exe", "app-1.0.0", "LegacyTestApp.exe")]
-    [InlineData("LegacyTestApp-ClowdV3-Setup.exe", "current", "LegacyTestApp.exe")]
-    [InlineData("LegacyTestApp-SquirrelWinV2-Setup.exe", "app-1.0.0", "LegacyTestApp.exe")]
-    [InlineData("LegacyTestApp-Velopack0084-Setup.exe", "current", "LegacyTestApp.exe")]
-    [InlineData("LegacyTestApp-Velopack1298-Setup.exe", "current", "TestApp.exe")]
-    public async Task LegacyAppCanMigrate(string fixture, string origDirName, string initialExeName)
-    {
-        Assert.SkipUnless(VelopackRuntimeInfo.IsWindows, "Windows only");
-        using var logger = _output.BuildLoggerFor<WindowsPackTests>();
-
-        var rootDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LegacyTestApp");
-        if (Directory.Exists(rootDir)) {
-            IoUtil.Retry(() => IoUtil.DeleteFileOrDirectoryHard(rootDir), 10, 1000);
-        }
-
-        var setup = PathHelper.GetFixture(fixture);
-        // The 0.0.84-era setup.exe predates app.manifest declaring asInvoker, so Win11 24H2+ UAC
-        // installer detection would demand elevation for it; RunAsInvoker disables that heuristic
-        // (a no-op for the fixtures that already declare asInvoker).
-        var setupPsi = new ProcessStartInfo(setup) { UseShellExecute = false };
-        setupPsi.Environment["__COMPAT_LAYER"] = "RunAsInvoker";
-        var p = Process.Start(setupPsi);
-        p!.WaitForExit();
-
-        var currentDir = Path.Combine(rootDir, origDirName);
-        var appExe = Path.Combine(currentDir, initialExeName);
-        var updateExe = Path.Combine(rootDir, "Update.exe");
-
-        var assertAppExe = appExe;
-        IoUtil.Retry(
-            () => {
-                Assert.True(File.Exists(assertAppExe));
-                Assert.True(File.Exists(updateExe));
-            },
-            retries: 10,
-            retryDelay: 1000);
-
-        using var _1 = TempUtil.GetTempDirectory(out var releaseDir);
-        await WindowsPackTests.PackTestApp("LegacyTestApp", "2.0.0", "hello!", releaseDir, logger);
-
-        WindowsTestHelper.RunNoCoverage(appExe, ["download", releaseDir], currentDir, logger, exitCode: 0);
-        WindowsTestHelper.RunNoCoverage(appExe, ["apply", releaseDir], currentDir, logger, exitCode: null);
-
-        logger.Info("TEST: " + DateTime.Now.ToLongTimeString());
-
-        // update.exe performs the migration in a separate process; the "restarted" file (written by
-        // the app when it detects the squirrel restart) is the last observable step, so poll for
-        // the full end state instead of sleeping a fixed amount
-        TestHelper.WaitUntil(
-            () => {
-                if (origDirName != "current") {
-                    Assert.False(Directory.Exists(Path.Combine(rootDir, origDirName)));
-                }
-
-                Assert.True(Directory.Exists(Path.Combine(rootDir, "current")));
-                Assert.True(File.Exists(Path.Combine(rootDir, "current", "TestApp.exe")));
-                Assert.False(Directory.EnumerateDirectories(rootDir, "app-*").Any());
-                Assert.False(Directory.Exists(Path.Combine(rootDir, "staging")));
-                Assert.True(File.Exists(Path.Combine(rootDir, "restarted")));
-            },
-            timeoutMs: 60_000);
-        currentDir = Path.Combine(rootDir, "current");
-        appExe = Path.Combine(currentDir, "TestApp.exe");
-
-        var logPath = WindowsTestHelper.GetLogFilePath("LegacyTestApp");
-        string logContents = WindowsTestHelper.ReadFileWithRetry(logPath, logger);
-        logger.Info("Velopack.log:" + Environment.NewLine + logContents);
-        logger.Info("TEST: " + DateTime.Now.ToLongTimeString());
-
-        var chk3version = WindowsTestHelper.RunNoCoverage(appExe, ["version"], currentDir, logger);
-        Assert.EndsWith(Environment.NewLine + "2.0.0", chk3version);
     }
 }
