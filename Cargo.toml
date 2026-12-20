@@ -42,14 +42,15 @@ xml = "1.4"
 glob = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0" }
-zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.8.2", default-features = false, features = ["deflate", "zstd"] }
 thiserror = "2.0"
 lazy_static = "1.5"
 regex = "1.13"
 normpath = "1.5"
 bitflags = "2.13"
 rand = "0.10"
-zstd = "0.14"
+# same zstd release as zip's zstd feature, so one zstd-sys is built and linked
+zstd = { version = "0.14.4", default-features = false }
 anyhow = "1.0"
 cfb = "0.16"
 pretty-bytes-rust = "0.3"

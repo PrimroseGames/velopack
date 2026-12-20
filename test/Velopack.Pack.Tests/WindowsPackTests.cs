@@ -74,7 +74,7 @@ public class WindowsPackTests
         var releasesPath2 = Path.Combine(tmpReleaseDir, $"releases.asd123.json");
         Assert.True(File.Exists(releasesPath2));
 
-        EasyZip.ExtractZipToDirectory(logger.ToVelopackLogger(), nupkgPath, unzipDir);
+        ZstdZip.ExtractToDirectory(logger.ToVelopackLogger(), nupkgPath, unzipDir);
 
         // does nuspec exist and is it valid
         var nuspecPath = Path.Combine(unzipDir, $"{id}.nuspec");
@@ -137,7 +137,7 @@ public class WindowsPackTests
         // nupkg, with the suffix stripped (mirrors Bundle.extract_stubs_to_dir in Rust).
         var nupkgPath = Path.Combine(tmpReleaseDir, $"{id}-{version}-full.nupkg");
         Assert.True(File.Exists(nupkgPath));
-        EasyZip.ExtractZipToDirectory(logger.ToVelopackLogger(), nupkgPath, nupkgDir);
+        ZstdZip.ExtractToDirectory(logger.ToVelopackLogger(), nupkgPath, nupkgDir);
         var nupkgStub = Directory.EnumerateFiles(nupkgDir, "*_ExecutionStub.exe", SearchOption.AllDirectories).Single();
         var updaterLauncherName = Path.GetFileName(nupkgStub).Replace("_ExecutionStub.exe", ".exe");
 
@@ -189,7 +189,7 @@ public class WindowsPackTests
 
         var nupkgPath = Path.Combine(tmpReleaseDir, $"{id}-{version}-full.nupkg");
         Assert.True(File.Exists(nupkgPath));
-        EasyZip.ExtractZipToDirectory(logger.ToVelopackLogger(), nupkgPath, nupkgDir);
+        ZstdZip.ExtractToDirectory(logger.ToVelopackLogger(), nupkgPath, nupkgDir);
         Assert.Empty(Directory.EnumerateFiles(nupkgDir, "*_ExecutionStub.exe", SearchOption.AllDirectories));
 
         // The portable root keeps Update.exe and current/, and nothing else executable.
@@ -287,7 +287,7 @@ public class WindowsPackTests
         var deltaPath = Path.Combine(releaseDir, $"{id}-2.0.0-delta.nupkg");
         Assert.True(File.Exists(deltaPath));
         using var _2 = TempUtil.GetTempDirectory(out var extractDir);
-        EasyZip.ExtractZipToDirectory(logger.ToVelopackLogger(), deltaPath, extractDir);
+        ZstdZip.ExtractToDirectory(logger.ToVelopackLogger(), deltaPath, extractDir);
         var extractStringDiff = Path.Combine(extractDir, "lib", "app", "test_string.txt.zsdiff");
         var extractStringShasum = Path.Combine(extractDir, "lib", "app", "test_string.txt.shasum");
         Assert.True(File.Exists(extractStringDiff));
@@ -463,7 +463,7 @@ public class WindowsPackTests
 
         var nupkgPath = Path.Combine(tmpReleaseDir, $"{id}-{version}-full.nupkg");
         Assert.True(File.Exists(nupkgPath));
-        EasyZip.ExtractZipToDirectory(logger.ToVelopackLogger(), nupkgPath, unzipDir);
+        ZstdZip.ExtractToDirectory(logger.ToVelopackLogger(), nupkgPath, unzipDir);
 
         var squirrelExePath = Path.Combine(unzipDir, "lib", "app", "Squirrel.exe");
         Assert.True(File.Exists(squirrelExePath), "Expected Squirrel.exe (Update.exe) in the package");

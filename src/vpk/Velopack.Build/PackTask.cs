@@ -46,6 +46,8 @@ public class PackTask : MSBuildAsyncTask
 
     public string? DeltaMode { get; set; } = "BestSpeed";
 
+    public int ZstdLevel { get; set; } = 9;
+
     public string? Channel { get; set; }
 
     public string? Exclude { get; set; }

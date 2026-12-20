@@ -42,6 +42,10 @@ public abstract class PackCommand : PlatformCommand
 
     protected Option<DeltaMode> DeltaModeOption { get; private set; }
 
+    public int ZstdLevel { get; private set; }
+
+    protected Option<int> ZstdLevelOption { get; private set; }
+
     public string Exclude { get; private set; }
 
     protected Option<string> ExcludeOption { get; private set; }
@@ -90,6 +94,11 @@ public abstract class PackCommand : PlatformCommand
             .SetDefault(DeltaMode.BestSpeed)
             .SetDescription("Disable or set the delta generation mode.")
             .SetArgumentHelpName("MODE");
+
+        ZstdLevelOption = AddOption<int>((v) => ZstdLevel = v, ["--zstdLevel"])
+            .SetDefault(ZstdZip.DefaultLevel)
+            .SetDescription($"Zstandard compression level for package contents ({ZstdZip.MinLevel}-{ZstdZip.MaxLevel}).")
+            .SetArgumentHelpName("LEVEL");
 
         IconOption = AddOption<FileInfo>((v) => Icon = v.ToFullNameOrNull(), ["-i", "--icon"])
             .SetDescription($"Path to icon file for package.")

@@ -274,7 +274,13 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
     protected virtual Task<string> CreateDeltaPackage(Action<int> progress, string releasePkg, string prevReleasePkg, string outputPath, DeltaMode mode)
     {
         var deltaBuilder = new DeltaPackageBuilder(Log);
-        var (dp, stats) = deltaBuilder.CreateDeltaPackage(new ReleasePackage(prevReleasePkg), new ReleasePackage(releasePkg), outputPath, mode, progress);
+        var (dp, stats) = deltaBuilder.CreateDeltaPackage(
+            new ReleasePackage(prevReleasePkg),
+            new ReleasePackage(releasePkg),
+            outputPath,
+            mode,
+            progress,
+            Options.ZstdLevel);
         return Task.FromResult(dp.PackageFile);
     }
 
@@ -285,24 +291,29 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
 
     protected virtual async Task CreateReleasePackage(Action<int> progress, string packDir, string outputPath)
     {
-        var stagingDir = TempDir.CreateSubdirectory("CreateReleasePackage");
+        var nuspecName = Options.PackId + ".nuspec";
+        var entries = new List<ZstdZipEntry> { ZstdZipEntry.FromText(nuspecName, GenerateNuspecContent()) };
+        entries.AddRange(GetReleasePackageAppEntries(packDir));
 
-        var nuspecPath = Path.Combine(stagingDir.FullName, Options.PackId + ".nuspec");
-        File.WriteAllText(nuspecPath, GenerateNuspecContent());
-
-        var appDir = stagingDir.CreateSubdirectory("lib").CreateSubdirectory("app");
-        CopyFiles(new DirectoryInfo(packDir), appDir, CoreUtil.CreateProgressDelegate(progress, 0, 30));
-
-        var metadataFiles = GetReleaseMetadataFiles();
-        foreach (var kvp in metadataFiles) {
-            File.Copy(kvp.Value, Path.Combine(stagingDir.FullName, kvp.Key), true);
+        foreach (var kvp in GetReleaseMetadataFiles()) {
+            entries.RemoveAll(e => e.Name == kvp.Key);
+            entries.Add(ZstdZipEntry.FromFile(kvp.Key, kvp.Value));
         }
 
-        AddContentTypesAndRel(nuspecPath);
+        entries.AddRange(CreateContentTypesAndRel(nuspecName, entries));
+        ZstdZip.SortEntries(entries);
 
-        await EasyZip.CreateZipFromDirectoryAsync(Log.ToVelopackLogger(), outputPath, stagingDir.FullName, CoreUtil.CreateProgressDelegate(progress, 30, 100));
+        var options = new ZstdZipWriterOptions { Level = Options.ZstdLevel };
+        await ZstdZip.WriteAsync(outputPath, entries, options, progress, Log.ToVelopackLogger());
         progress(100);
     }
+
+    /// <summary>
+    /// The lib/app entries of the release package: everything in the pack dir, unfiltered. Links are read through on Windows
+    /// and kept as '.__symlink' entries elsewhere.
+    /// </summary>
+    protected virtual IEnumerable<ZstdZipEntry> GetReleasePackageAppEntries(string packDir) =>
+        ZstdZip.EnumerateDirectory(packDir, "lib/app/", followSymlinks: VelopackRuntimeInfo.IsWindows);
 
     protected virtual Dictionary<string, string> GetReleaseMetadataFiles() => [];
 
@@ -369,11 +380,14 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
         }
     }
 
-    protected virtual void AddContentTypesAndRel(string nuspecPath)
+    protected virtual IEnumerable<ZstdZipEntry> CreateContentTypesAndRel(string nuspecName, IEnumerable<ZstdZipEntry> packageEntries)
     {
-        var rootDirectory = Path.GetDirectoryName(nuspecPath);
-        var extensions = Directory.EnumerateFiles(rootDirectory, "*", SearchOption.AllDirectories)
-            .Select(p => Path.GetExtension(p).TrimStart('.').ToLower())
+        var extensions = packageEntries
+            .Where(e => !e.IsDirectory && !e.IsDirectorySymlink)
+            .Select(e => e.Name.EndsWith(ZstdZip.SymlinkExtension, StringComparison.Ordinal)
+                ? e.Name.Substring(0, e.Name.Length - ZstdZip.SymlinkExtension.Length)
+                : e.Name)
+            .Select(n => Path.GetExtension(n).TrimStart('.').ToLowerInvariant())
             .Distinct()
             .Where(ext => !String.IsNullOrWhiteSpace(ext))
             .Select(ext => $"""  <Default Extension="{ext}" ContentType="application/octet" />""")
@@ -387,18 +401,17 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
             </Types>
             """;
 
-        File.WriteAllText(Path.Combine(rootDirectory, NugetUtil.ContentTypeFileName), contentType);
-
-        var relsDir = Path.Combine(rootDirectory, "_rels");
-        Directory.CreateDirectory(relsDir);
-
         var rels = $"""
             <?xml version="1.0" encoding="utf-8"?>
             <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-              <Relationship Type="http://schemas.microsoft.com/packaging/2010/07/manifest" Target="/{Path.GetFileName(nuspecPath)}" Id="R1" />
+              <Relationship Type="http://schemas.microsoft.com/packaging/2010/07/manifest" Target="/{nuspecName}" Id="R1" />
             </Relationships>
             """;
-        File.WriteAllText(Path.Combine(relsDir, ".rels"), rels);
+
+        return [
+            ZstdZipEntry.FromText(NugetUtil.ContentTypeFileName, contentType),
+            ZstdZipEntry.FromText("_rels/.rels", rels),
+        ];
     }
 
     protected string GetEffectiveTitle() => Options.PackTitle ?? Options.PackId;

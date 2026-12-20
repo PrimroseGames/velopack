@@ -10,6 +10,8 @@ public class WindowsReleasifyOptions : WindowsSigningOptions
 
     public DeltaMode DeltaMode { get; set; } = DeltaMode.BestSpeed;
 
+    public int ZstdLevel { get; set; } = ZstdZip.DefaultLevel;
+
     public string Runtimes { get; set; }
 
     public string SplashImage { get; set; }

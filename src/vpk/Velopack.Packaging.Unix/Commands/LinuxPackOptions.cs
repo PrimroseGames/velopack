@@ -27,6 +27,8 @@ public class LinuxPackOptions : IPackOptions
 
     public DeltaMode DeltaMode { get; set; } = DeltaMode.BestSpeed;
 
+    public int ZstdLevel { get; set; } = ZstdZip.DefaultLevel;
+
     public string Channel { get; set; }
 
     public string Exclude { get; set; } = @".*\.pdb";

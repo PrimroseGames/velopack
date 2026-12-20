@@ -68,6 +68,7 @@
       Icon="$(VelopackIcon)"
       ReleaseNotes="$(VelopackReleaseNotes)"
       DeltaMode="$(VelopackDeltaMode)"
+      ZstdLevel="$(VelopackZstdLevel)"
       Channel="$(VelopackChannel)"
       Exclude="$(VelopackExclude)"
       NoPortable="$(VelopackNoPortable)"

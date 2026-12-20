@@ -28,7 +28,7 @@ namespace Velopack.Packaging.Compression
             Log.Info($"Applying delta package from {deltaPackageZip} to delta staging directory.");
 
             using var _1 = TempUtil.GetTempDirectory(out var deltaPath, BaseTempDir);
-            EasyZip.ExtractZipToDirectory(Log, deltaPackageZip, deltaPath);
+            ZstdZip.ExtractToDirectory(Log, deltaPackageZip, deltaPath);
             progress(10);
 
             var pathsVisited = new List<string>();

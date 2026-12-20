@@ -79,10 +79,11 @@ impl BundleZip<'_> {
     pub fn calculate_size(&self) -> (u64, u64) {
         let mut total_uncompressed_size = 0u64;
         let mut total_compressed_size = 0u64;
-        let mut archive = self.zip.borrow_mut();
+        let archive = self.zip.borrow();
 
+        // central directory only: no decoder is created and no local header is read
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
+            if let Ok(file) = archive.by_index_data(i) {
                 total_uncompressed_size += file.size();
                 total_compressed_size += file.compressed_size();
             }
@@ -125,15 +126,8 @@ impl BundleZip<'_> {
     where
         F: Fn(&str) -> bool,
     {
-        let mut archive = self.zip.borrow_mut();
-        for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
-                if file.name().is_ok_and(|name| predicate(&name)) {
-                    return Some(i);
-                }
-            }
-        }
-        None
+        let archive = self.zip.borrow();
+        (0..archive.len()).find(|&i| archive.name_for_index(i).is_some_and(|name| name.is_ok_and(|name| predicate(&name))))
     }
 
     pub fn extract_zip_idx_to_path<T: AsRef<Path>>(&self, index: usize, path: T) -> Result<(), Error> {
@@ -227,11 +221,11 @@ impl BundleZip<'_> {
     }
 
     pub fn get_file_names(&self) -> Result<Vec<String>, Error> {
-        let mut files: Vec<String> = Vec::new();
-        let mut archive = self.zip.borrow_mut();
+        let archive = self.zip.borrow();
+        let mut files: Vec<String> = Vec::with_capacity(archive.len());
         for i in 0..archive.len() {
-            let file = archive.by_index(i)?;
-            files.push(file.name()?.into_owned());
+            let name = archive.name_for_index(i).ok_or(zip::result::ZipError::FileNotFound)??;
+            files.push(name.into_owned());
         }
         Ok(files)
     }
@@ -272,26 +266,19 @@ impl BundleZip<'_> {
     /// renaming them by stripping the `_ExecutionStub` suffix (e.g. `Blah_ExecutionStub.exe` -> `Blah.exe`).
     pub fn extract_stubs_to_dir<P: AsRef<Path>>(&self, dir: P) -> Result<(), Error> {
         let dir = dir.as_ref();
-        let mut archive = self.zip.borrow_mut();
         let stub_suffix = "_ExecutionStub.exe";
-        for i in 0..archive.len() {
-            let name = match archive.by_index(i).and_then(|f| f.name().map(|n| n.into_owned())) {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
+        for (i, name) in self.get_file_names()?.into_iter().enumerate() {
             let file_name = match name.rsplit(&['/', '\\']).next() {
                 Some(n) if n.ends_with(stub_suffix) => n.to_string(),
                 _ => continue,
             };
             let dest_name = file_name.replace(stub_suffix, ".exe");
             let dest_path = dir.join(&dest_name);
-            drop(archive);
             info!("Extracting stub '{}' to '{:?}'", file_name, dest_path);
             match self.extract_zip_idx_to_path(i, &dest_path) {
                 Ok(_) => info!("Successfully extracted stub executable: {:?}", dest_path),
                 Err(e) => warn!("Failed to extract stub executable {:?}: {} (non-fatal)", dest_path, e),
             }
-            archive = self.zip.borrow_mut();
         }
         Ok(())
     }

@@ -1,8 +1,8 @@
 #nullable enable
-using System.IO.Compression;
 using System.Runtime.Versioning;
 using Velopack.Core;
 using Velopack.Core.Abstractions;
+using Velopack.Packaging.Compression;
 using Velopack.Packaging.Windows.Commands;
 using Velopack.Packaging.Windows.Signing;
 using Velopack.TestCommon;
@@ -55,7 +55,7 @@ public class AzureTrustedSigningPackTests
         // every PE in the full package was signed by us, except binaries that were already signed by their publisher
         var fullNupkg = Assert.Single(Directory.EnumerateFiles(releaseDir, "*-full.nupkg"));
         var extractDir = Path.Combine(workDir, "extracted");
-        ZipFile.ExtractToDirectory(fullNupkg, extractDir);
+        ZstdZip.ExtractToDirectory(null, fullNupkg, extractDir);
         var appDir = Path.Combine(extractDir, "lib", "app");
         var packagedPe = Directory.EnumerateFiles(appDir, "*", SearchOption.AllDirectories)
             .Where(f => PathUtil.FileIsLikelyPEImage(f))

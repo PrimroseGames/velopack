@@ -1,6 +1,7 @@
 using FluentValidation;
 using Velopack.Core.Validation;
 using Velopack.Packaging.Abstractions;
+using Velopack.Packaging.Compression;
 
 namespace Velopack.Packaging;
 
@@ -16,6 +17,7 @@ public class PackOptionsValidator<T> : OptionsValidator<T> where T : class, IPac
         RuleFor(x => x.Exclude).MustBeValidRegex();
         RuleFor(x => x.Channel).MustBeValidNuGetId();
         RuleFor(x => x.TargetRuntime).MustBeSupportedRid();
+        RuleFor(x => x.ZstdLevel).InclusiveBetween(ZstdZip.MinLevel, ZstdZip.MaxLevel);
         RuleFor(x => x.NoPortable)
             .Must((opt, noPortable) => !(noPortable && opt.NoInst))
             .WithMessage("Cannot use 'noPortable' and 'noInst' options together, please choose one.");

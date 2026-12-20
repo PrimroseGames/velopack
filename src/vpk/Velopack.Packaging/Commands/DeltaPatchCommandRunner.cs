@@ -24,7 +24,7 @@ public class DeltaPatchCommandRunner : ValidatedCommand<DeltaPatchOptions, Delta
 
         var delta = new DeltaEmbedded(HelperFile.GetZstdPath(), _logger, tmp);
         var veloLogger = _logger.ToVelopackLogger();
-        EasyZip.ExtractZipToDirectory(veloLogger, options.BasePackage, workDir);
+        ZstdZip.ExtractToDirectory(veloLogger, options.BasePackage, workDir);
 
         await _console.ExecuteProgressAsync(
             async (ctx) => {
@@ -41,7 +41,7 @@ public class DeltaPatchCommandRunner : ValidatedCommand<DeltaPatchOptions, Delta
                 await ctx.RunTask(
                     $"Building {Path.GetFileName(options.OutputFile)}",
                     async (progress) => {
-                        await EasyZip.CreateZipFromDirectoryAsync(veloLogger, options.OutputFile, workDir, progress);
+                        await ZstdZip.CreateFromDirectoryAsync(options.OutputFile, workDir, null, progress, veloLogger);
                         progress(100);
                     });
             });

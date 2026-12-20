@@ -118,6 +118,11 @@ The `vpk pack` command (`PackageBuilder<T>` in `Velopack.Packaging`) runs platfo
 
 3. **Package creation** (parallel): Builds multiple outputs simultaneously:
    - **Release package** (`.nupkg`): ZIP with `lib/app/` containing all app files + update binary + `sq.version` manifest, plus a `.nuspec` with metadata. This is the canonical package format.
+     Written by `ZstdZip` (`Velopack.Packaging/Compression`) straight from the pack dir, no staging copy: entries outside `lib/`
+     plus `lib/app/Squirrel.exe` and `lib/app/sq.version` are Deflate (lib-csharp reads them with System.IO.Compression);
+     every other entry is zstd (method 93, `--zstdLevel`, default 9), or Stored if empty or zstd saves under 2%. Entries are
+     compressed in parallel within a memory budget and written in ordinal name order, so output is byte-identical for the same
+     input. Delta build/apply and `vpk delta patch` read and write packages with it too; the portable zip stays on `EasyZip`.
    - **Portable package**: On Windows: ZIP with `Update.exe`, `current/` dir, execution stub, and `.portable` marker. On Linux: AppImage (squashfs appended to runtime binary). On macOS: ditto ZIP of `.app` bundle.
    - **Setup installer**: On Windows: `setup.exe` template with the `.nupkg` appended as a bundle (offset+length header + signature). Optional MSI via WiX 5 compilation from Handlebars templates. On macOS: `.pkg` via `pkgbuild`.
    - **Delta package** (`.delta.nupkg`): Created if a previous release exists. Compares files between old and new releases — unchanged files get zero-length `.diff` markers, changed files get zstd patches (`.zsdiff`), new files included as-is. zstd is the only supported patch format (creation and apply); zstd being unavailable fails delta creation. Legacy `.bsdiff`/msdelta patches are rejected with an "Unsupported patch format" error on apply. vpk shells out to `zstd` once per changed file (`Zstd.cs`); on Windows `zstd.exe` mangles non-ASCII argument characters (facebook/zstd#3882), so when any path is non-ASCII the files are moved into a temp dir under ASCII names and zstd runs there with relative paths.

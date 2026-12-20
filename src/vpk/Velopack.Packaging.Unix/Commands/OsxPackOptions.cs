@@ -11,6 +11,8 @@ public class OsxPackOptions : OsxBundleOptions, IPackOptions
 
     public DeltaMode DeltaMode { get; set; } = DeltaMode.BestSpeed;
 
+    public int ZstdLevel { get; set; } = ZstdZip.DefaultLevel;
+
     public bool NoInst { get; set; }
 
     public bool NoPortable { get; set; }

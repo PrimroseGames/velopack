@@ -6,6 +6,7 @@ public interface IPackOptions : INugetPackCommand, IPlatformOptions
 {
     string Channel { get; set; }
     DeltaMode DeltaMode { get; set; }
+    int ZstdLevel { get; set; }
     string EntryExecutableName { get; set; }
     string Icon { get; set; }
     string Exclude { get; set; }

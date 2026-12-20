@@ -34,6 +34,23 @@ public abstract class ReleaseCommandTests<T> : BaseCommandTests<T>
     }
 
     [Fact]
+    public void ZstdLevel_DefaultsAndParses()
+    {
+        Assert.Equal(Packaging.Compression.ZstdZip.DefaultLevel, ParseAndMap(GetRequiredDefaultOptions()).ZstdLevel);
+        Assert.Equal(19, ParseAndMap(GetRequiredDefaultOptions() + "--zstdLevel 19").ZstdLevel);
+    }
+
+    [Fact]
+    public void ZstdLevel_OutOfRange_FailsValidation()
+    {
+        var result = Validate(ParseAndMap(GetRequiredDefaultOptions() + "--zstdLevel 23"));
+        Assert.Contains(result.Errors, e => e.PropertyName == nameof(WindowsPackOptions.ZstdLevel));
+        Assert.DoesNotContain(
+            Validate(ParseAndMap(GetRequiredDefaultOptions() + "--zstdLevel 22")).Errors,
+            e => e.PropertyName == nameof(WindowsPackOptions.ZstdLevel));
+    }
+
+    [Fact]
     public void Runtime_WithValue_ParsesValue()
     {
         var command = new T();

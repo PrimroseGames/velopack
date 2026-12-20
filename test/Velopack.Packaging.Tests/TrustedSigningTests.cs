@@ -1,7 +1,7 @@
-using System.IO.Compression;
 using System.Runtime.Versioning;
 using Azure.Core;
 using Azure.Identity;
+using Velopack.Packaging.Compression;
 using Velopack.Packaging.Tests.Signing;
 using Velopack.Packaging.Windows;
 using Velopack.Packaging.Windows.Signing;
@@ -82,7 +82,7 @@ public class TrustedSigningTests
 
         // the binaries inside the full package were signed by the pack dir signing step
         var fullNupkg = Assert.Single(Directory.EnumerateFiles(releaseDir, "*-full.nupkg"));
-        ZipFile.ExtractToDirectory(fullNupkg, extractDir);
+        ZstdZip.ExtractToDirectory(null, fullNupkg, extractDir);
         var packagedFiles = Directory.EnumerateFiles(Path.Combine(extractDir, "lib", "app"))
             .Where(x => PathUtil.FileIsLikelyPEImage(x))
             .ToList();

@@ -132,11 +132,10 @@ public class LinuxPackCommandRunner : PackageBuilder<LinuxPackOptions, LinuxPack
         return machine;
     }
 
-    protected override Task CreateReleasePackage(Action<int> progress, string packDir, string outputPath)
+    protected override IEnumerable<ZstdZipEntry> GetReleasePackageAppEntries(string packDir)
     {
-        var dir = TempDir.CreateSubdirectory("CreateReleasePackage.Linux");
-        File.Copy(PortablePackagePath, Path.Combine(dir.FullName, Options.PackId + ".AppImage"), true);
-        return base.CreateReleasePackage(progress, dir.FullName, outputPath);
+        int? mode = OperatingSystem.IsWindows() ? null : (int) File.GetUnixFileMode(PortablePackagePath);
+        return [ZstdZipEntry.FromFile("lib/app/" + Options.PackId + ".AppImage", PortablePackagePath, mode)];
     }
 
     protected override Task<string> CreateDeltaPackage(Action<int> progress, string releasePkg, string prevReleasePkg, string outputPkg, DeltaMode mode)
