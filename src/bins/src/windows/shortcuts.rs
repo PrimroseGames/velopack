@@ -119,6 +119,12 @@ unsafe fn unsafe_update_app_manifest_lnks(next_app: &VelopackLocator, previous_a
     info!("Will update all current shortcuts: {:?}", current_shortcuts);
 
     for (flag, lnk) in current_shortcuts.iter_mut() {
+        // the app's own shortcuts to another exe, or to the main one with arguments, keep their icon and aumid
+        if !unsafe_is_main_shortcut(lnk, &app_main_exe) {
+            info!("Leaving shortcut '{:?}', which the app made itself.", lnk.get_link_path());
+            continue;
+        }
+
         let flag = flag.to_owned();
         info!("Updating existing shortcut '{:?}' ({:?}).", lnk.get_link_path(), flag);
 
@@ -239,6 +245,15 @@ unsafe fn unsafe_update_app_manifest_lnks(next_app: &VelopackLocator, previous_a
             }
         }
     }
+}
+
+// whether a shortcut opens the app itself: its main exe with no arguments, or an exe that is gone
+unsafe fn unsafe_is_main_shortcut<P: AsRef<Path>>(lnk: &Lnk, main_exe: P) -> bool {
+    let target = match lnk.get_target_path() {
+        Ok(p) if p.exists() => p,
+        _ => return true,
+    };
+    lnk.get_arguments().map_or(true, |a| a.is_empty()) && is_same_file(main_exe, target).unwrap_or(false)
 }
 
 unsafe fn unsafe_find_best_rename_candidates<P: AsRef<Path>>(
@@ -732,4 +747,38 @@ fn test_shortcut_full_integration() {
         })
         .unwrap();
     }
+}
+
+#[test]
+fn test_only_shortcuts_to_the_app_itself_are_main() {
+    let dir = std::env::temp_dir().join(format!("velolnktest{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main_exe = dir.join("Main.exe");
+    let other_exe = dir.join("Other.exe");
+    std::fs::write(&main_exe, "main").unwrap();
+    std::fs::write(&other_exe, "other").unwrap();
+
+    let cases = [
+        (main_exe.clone(), "", true),
+        (main_exe.clone(), "--other-mode", false),
+        (other_exe, "", false),
+        (dir.join("Gone.exe"), "", true),
+    ];
+    for (i, (target, args, expected)) in cases.into_iter().enumerate() {
+        let link = dir.join(format!("{}.lnk", i));
+        let main_exe = main_exe.clone();
+        let is_main = unsafe {
+            unsafe_run_delegate_in_com_context(move || {
+                let mut l = Lnk::create_new()?;
+                l.set_target_path(&target)?;
+                l.set_arguments(args)?;
+                l.save_as(&link)?;
+                Ok(unsafe_is_main_shortcut(&Lnk::open_write(&link)?, &main_exe))
+            })
+            .unwrap()
+        };
+        assert_eq!(is_main, expected, "case {}", i);
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
