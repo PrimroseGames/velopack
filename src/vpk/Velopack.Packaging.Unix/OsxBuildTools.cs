@@ -268,6 +268,44 @@ public class OsxBuildTools
         Log.Debug(Exe.InvokeAndThrowIfNonZero("ditto", args, null));
     }
 
+    /// <summary>
+    /// Makes a compressed, read-only disk image named <paramref name="volumeName"/> holding a copy of the .app at
+    /// <paramref name="appBundle"/> and a link to /Applications, so opening it shows where to drag the app.
+    /// </summary>
+    public void CreateDmg(string appBundle, string volumeName, string outputDmg, string stagingDir)
+    {
+        if (File.Exists(outputDmg)) File.Delete(outputDmg);
+        if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true);
+        Directory.CreateDirectory(stagingDir);
+        try {
+            // ditto keeps the bundle's links, modes and signature intact
+            Log.Debug(Exe.InvokeAndThrowIfNonZero("ditto", [appBundle, Path.Combine(stagingDir, Path.GetFileName(appBundle))], null));
+            File.CreateSymbolicLink(Path.Combine(stagingDir, "Applications"), "/Applications");
+
+            Log.Debug($"Creating disk image '{outputDmg}'");
+            Log.Debug(Exe.InvokeAndThrowIfNonZero(
+                "hdiutil",
+                ["create", "-volname", volumeName, "-srcfolder", stagingDir, "-fs", "APFS", "-format", "ULFO", "-ov", outputDmg],
+                null));
+        } finally {
+            Directory.Delete(stagingDir, true);
+        }
+    }
+
+    /// <summary>Signs a disk image, which carries its signature inside the image file.</summary>
+    public void CodeSignDmg(string identity, string dmgPath, string keychainPath)
+    {
+        var args = new List<string> { "--sign", identity, "--timestamp", "--force" };
+        if (!String.IsNullOrEmpty(keychainPath)) {
+            args.Add("--keychain");
+            args.Add(keychainPath);
+        }
+
+        args.Add(dmgPath);
+        Log.Info($"Code signing disk image '{dmgPath}'");
+        Log.Debug(Exe.InvokeAndThrowIfNonZero("codesign", args, null));
+    }
+
     public string ExtractPkgToAppBundle(string pkgFile, string extractionTmpPath)
     {
         if (!File.Exists(pkgFile)) {

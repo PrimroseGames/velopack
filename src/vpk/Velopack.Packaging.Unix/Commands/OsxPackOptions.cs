@@ -17,6 +17,9 @@ public class OsxPackOptions : OsxBundleOptions, IPackOptions
 
     public bool NoPortable { get; set; }
 
+    /// <summary>The portable package is a disk image showing the app beside a link to Applications, not a zip.</summary>
+    public bool Dmg { get; set; }
+
     public string InstWelcome { get; set; }
 
     public string InstReadme { get; set; }

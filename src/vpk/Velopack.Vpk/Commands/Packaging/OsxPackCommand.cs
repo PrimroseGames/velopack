@@ -22,6 +22,8 @@ public class OsxPackCommand : OsxBundleCommand
 
     public string Keychain { get; private set; }
 
+    public bool Dmg { get; private set; }
+
     public OsxPackCommand()
         : base("pack", "Converts application files into a release and installer.")
     {
@@ -59,6 +61,9 @@ public class OsxPackCommand : OsxBundleCommand
         AddOption<string>((v) => NotaryProfile = v, ["--notaryProfile"])
             .SetDescription("Name of profile containing Apple credentials stored with notarytool.")
             .SetArgumentHelpName("NAME");
+
+        AddOption<bool>((v) => Dmg = v, ["--dmg"])
+            .SetDescription("Make the portable package a disk image (.dmg) holding the app beside a link to Applications, instead of a zip.");
 
         AddOption<FileInfo>((v) => Keychain = v.ToFullNameOrNull(), ["--keychain"])
             .SetDescription("Path to keychain file to use for codesign and notarytool.")

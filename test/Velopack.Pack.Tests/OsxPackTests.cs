@@ -272,7 +272,35 @@ public class OsxPackTests
         await runner.Run(options);
     }
 
-    private static async Task PackCSharpTestApp(string id, string version, string testString, string releaseDir, ILogger logger)
+    [Fact]
+    public async Task PackWithDmgMakesADiskImageToDragTheAppFrom()
+    {
+        Assert.SkipUnless(VelopackRuntimeInfo.IsOSX, "macOS only");
+        using var logger = _output.BuildLoggerFor<OsxPackTests>();
+        using var _1 = TempUtil.GetTempDirectory(out var releaseDir);
+        using var _2 = TempUtil.GetTempDirectory(out var mountDir);
+        const string id = "OsxDmgTest";
+
+        await PackCSharpTestApp(id, "1.0.0", "version 1 test", releaseDir, logger, dmg: true);
+
+        var dmgPath = Path.Combine(releaseDir, $"{id}-osx-Portable.dmg");
+        Assert.True(File.Exists(dmgPath), $"Expected {dmgPath} to exist");
+        Assert.False(File.Exists(Path.ChangeExtension(dmgPath, ".zip")), "a zip was made as well as the disk image");
+
+        Exe.InvokeAndThrowIfNonZero("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir, dmgPath], null);
+        try {
+            var bundlePath = Path.Combine(mountDir, $"{id}.app");
+            Assert.True(Directory.Exists(bundlePath), $"Expected {bundlePath} in the image");
+            Assert.Equal("/Applications", new FileInfo(Path.Combine(mountDir, "Applications")).LinkTarget);
+            var appExe = Path.Combine(bundlePath, "Contents", "MacOS", "TestApp");
+            var version = TestHelper.RunNoCoverage(appExe, ["version"], mountDir, logger);
+            Assert.EndsWith(Environment.NewLine + "1.0.0", version);
+        } finally {
+            Exe.InvokeAndThrowIfNonZero("hdiutil", ["detach", mountDir], null);
+        }
+    }
+
+    private static async Task PackCSharpTestApp(string id, string version, string testString, string releaseDir, ILogger logger, bool dmg = false)
     {
         using var _ = TempUtil.GetTempDirectory(out var workDir);
 
@@ -289,6 +317,7 @@ public class OsxPackTests
                 PackVersion = version,
                 TargetRuntime = rid,
                 PackDirectory = publishDir,
+                Dmg = dmg,
             };
 
             var runner = new Velopack.Packaging.Unix.Commands.OsxPackCommandRunner(logger, console);

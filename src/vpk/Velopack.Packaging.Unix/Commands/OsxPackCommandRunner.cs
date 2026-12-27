@@ -195,11 +195,33 @@ public class OsxPackCommandRunner : PackageBuilder<OsxPackOptions, OsxPackOption
         return Task.CompletedTask;
     }
 
+    protected override string GetPortableName(string packId, string channel)
+    {
+        var name = base.GetPortableName(packId, channel);
+        return Options.Dmg ? Path.ChangeExtension(name, ".dmg") : name;
+    }
+
     protected override Task CreatePortablePackage(Action<int> progress, string packDir, string outputPath)
     {
         progress(-1); // indeterminate
         var helper = new OsxBuildTools(Log);
-        helper.CreateDittoZip(packDir, outputPath);
+        if (!Options.Dmg) {
+            helper.CreateDittoZip(packDir, outputPath);
+            progress(100);
+            return Task.CompletedTask;
+        }
+
+        // the app was signed and notarized above; the image around it gets its own signature and ticket
+        var volumeName = Options.PackTitle ?? Options.PackId;
+        helper.CreateDmg(packDir, volumeName, outputPath, Path.Combine(TempDir.FullName, "dmg_staging"));
+        if (!string.IsNullOrEmpty(Options.SignAppIdentity)) {
+            helper.CodeSignDmg(Options.SignAppIdentity, outputPath, Options.Keychain);
+            if (!string.IsNullOrEmpty(Options.NotaryProfile)) {
+                helper.Notarize(outputPath, Options.NotaryProfile, Options.Keychain);
+                helper.Staple(outputPath);
+            }
+        }
+
         progress(100);
         return Task.CompletedTask;
     }

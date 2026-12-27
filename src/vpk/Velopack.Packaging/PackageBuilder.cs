@@ -133,7 +133,7 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
                     portableTask = ctx.RunTask(
                         "Building portable package",
                         async (progress) => {
-                            var suggestedName = DefaultName.GetSuggestedPortableName(packId, channel, TargetOs);
+                            var suggestedName = GetPortableName(packId, channel);
                             var path = assetCache.MakeAssetPath(suggestedName, VelopackAssetType.Portable);
                             await CreatePortablePackage(progress, packDirectory, path);
                         });
@@ -270,6 +270,9 @@ public abstract class PackageBuilder<T, TValidator> : ValidatedCommand<T, TValid
     }
 
     protected abstract Task CreatePortablePackage(Action<int> progress, string packDir, string outputPath);
+
+    /// <summary>The file name of the portable package.</summary>
+    protected virtual string GetPortableName(string packId, string channel) => DefaultName.GetSuggestedPortableName(packId, channel, TargetOs);
 
     protected virtual Task<string> CreateDeltaPackage(Action<int> progress, string releasePkg, string prevReleasePkg, string outputPath, DeltaMode mode)
     {
