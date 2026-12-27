@@ -58,6 +58,8 @@ public class OsxPackCommandRunner : PackageBuilder<OsxPackOptions, OsxPackOption
         // Files in the MacOS directory need to be signed, but text files are signed via xattrs, which we don't yet preserve
         // in nupkg releases. Instead we can put it in the Resources dir and symlink to it. Symlinks don't need to be signed.
         var resourcesdir = structure.ResourcesDirectory;
+        // a prebuilt .app with no resources of its own may not have the folder
+        Directory.CreateDirectory(resourcesdir);
         File.WriteAllText(Path.Combine(resourcesdir, CoreUtil.SpecVersionFileName), GenerateNuspecContent());
         SymbolicLink.Create(
             Path.Combine(macosdir, CoreUtil.SpecVersionFileName),
