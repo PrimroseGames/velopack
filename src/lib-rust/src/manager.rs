@@ -362,7 +362,7 @@ impl UpdateManager {
 
     fn create_delta_update_strategy(&self, velopack_asset_feed: &[VelopackAsset], latest_remote: (&VelopackAsset, Version)) -> UpdateInfo {
         if !self.can_stage_deltas() {
-            info!("Delta updates need Windows and an installed file manifest, so they will be disabled.");
+            info!("Delta updates cannot be staged here, so they will be disabled.");
             return UpdateInfo::new_full(latest_remote.0.clone(), false);
         }
 
@@ -407,13 +407,18 @@ impl UpdateManager {
         UpdateInfo::new_delta(latest_remote.0.clone(), base, remotes_greater_than_local)
     }
 
-    /// Whether deltas can be staged against the installed app folder: Windows only, and only when it holds a file manifest.
+    /// Whether deltas can be staged against the installed app folder. On Windows it must hold a file manifest. A macOS
+    /// .app copied from a disk image or zip has none, and staging checks every file it reuses anyway, so it needs none.
+    /// A Linux AppImage is always replaced whole.
     fn can_stage_deltas(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            return true;
+        }
         cfg!(windows)
             && self
                 .inner
                 .locator
-                .get_current_bin_dir()
+                .get_installed_app_dir()
                 .join(crate::file_manifest::MANIFEST_FILE_NAME)
                 .is_file()
     }
@@ -439,9 +444,9 @@ impl UpdateManager {
 
     /// Downloads the specified updates to the local app packages directory. Progress is reported back to the caller via an optional Sender.
     /// This function will acquire a global update lock so may fail if there is already another update operation in progress.
-    /// - On Windows, if the update has delta packages within the delta limits and the installed app folder has a
-    ///   file manifest, this method downloads them and stages the new version's files next to the install, so
-    ///   applying the update only swaps folders.
+    /// - On Windows and macOS, if the update has delta packages within the delta limits (and, on Windows, the installed
+    ///   app folder has a file manifest), this method downloads them and stages the new version next to the install, so
+    ///   applying the update only swaps folders (on macOS, the .app bundle).
     /// - Otherwise, or if staging fails, this method downloads the full package of the update.
     ///
     /// Afterwards the packages directory holds only this update; older packages, deltas and partial downloads are deleted.
@@ -511,7 +516,7 @@ impl UpdateManager {
             return false;
         }
         if !self.can_stage_deltas() {
-            info!("Delta updates need Windows and an installed file manifest, downloading the full update.");
+            info!("Delta updates cannot be staged here, downloading the full update.");
             return false;
         }
         let size: u64 = update.DeltasToTarget.iter().map(|d| d.Size).sum();
@@ -589,7 +594,7 @@ impl UpdateManager {
             "stage".into(),
             "--silent".into(),
             "--old-dir".into(),
-            absolute_path(&self.inner.locator.get_current_bin_dir()).into(),
+            absolute_path(&self.inner.locator.get_installed_app_dir()).into(),
             "--output-dir".into(),
             absolute_path(staged_dir).into(),
         ];

@@ -7,6 +7,12 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 pub type Files = BTreeMap<String, Vec<u8>>;
 
+/// Where the version manifest sits in an app folder: inside a macOS .app's `Contents/Resources`, at the top elsewhere.
+#[cfg(target_os = "macos")]
+pub const VERSION: &str = "Contents/Resources/pkg.version";
+#[cfg(not(target_os = "macos"))]
+pub const VERSION: &str = "pkg.version";
+
 pub struct XorShift(u64);
 
 impl XorShift {
@@ -117,7 +123,7 @@ pub fn delta_entries(base_manifest: &[u8], base: &Files, new: &Files, carry: &[(
         let mode = match overrides.get(path.as_str()) {
             Some(mode) => *mode,
             None if base.get(path) == Some(data) => continue,
-            None if path == "pkg.version" || path == "Update.exe" => Carry::Whole(CompressionMethod::Deflated),
+            None if path == VERSION || path == "Update.exe" => Carry::Whole(CompressionMethod::Deflated),
             None => Carry::Whole(CompressionMethod::Zstd),
         };
         match mode {
@@ -155,7 +161,7 @@ pub fn write_installed(dir: &Path, files: &Files, with_manifest: bool) {
         fs::write(full, data).unwrap();
     }
     if with_manifest {
-        fs::write(dir.join("pkg.manifest"), manifest_bytes(files)).unwrap();
+        velopack::file_manifest::write_installed_manifest(dir, &manifest_bytes(files)).unwrap();
     }
 }
 

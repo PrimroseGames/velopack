@@ -275,6 +275,11 @@ impl BundleZip<'_> {
         let stub_regex = Regex::new("_ExecutionStub.exe$").unwrap();
         let symlink_regex = Regex::new(".__symlink$").unwrap();
         let updater_idx = self.find_zip_file(|name| name == crate::file_manifest::UPDATER_ENTRY_NAME);
+        // a file at the root of a signed .app breaks its seal, so macOS keeps the manifest on the bundle folder
+        #[cfg(target_os = "macos")]
+        let manifest_idx = self.find_zip_file(|name| name == crate::file_manifest::MANIFEST_ENTRY_NAME);
+        #[cfg(not(target_os = "macos"))]
+        let manifest_idx: Option<usize> = None;
 
         // for legacy support, we still extract the nuspec file to the current dir.
         // in newer versions, the nuspec is in the current dir in the package itself.
@@ -296,7 +301,7 @@ impl BundleZip<'_> {
         let mut symlinks: Vec<(usize, PathBuf)> = Vec::new();
 
         for (i, key) in files.iter().enumerate() {
-            if Some(i) == updater_idx || !re.is_match(key) || key.ends_with("/") || key.ends_with("\\") {
+            if Some(i) == updater_idx || Some(i) == manifest_idx || !re.is_match(key) || key.ends_with("/") || key.ends_with("\\") {
                 debug!("    {} Skipped '{}'", i, key);
                 continue;
             }
@@ -357,6 +362,14 @@ impl BundleZip<'_> {
                 misc::retry_io(|| fs::create_dir_all(parent))?;
             }
             misc::retry_io(|| Self::create_symlink(&link_path, &contents))?;
+        }
+
+        if let Some(i) = manifest_idx {
+            let mut archive = self.zip.borrow_mut();
+            let mut file = archive.by_index(i)?;
+            let mut bytes = Vec::with_capacity(file.size() as usize);
+            file.read_to_end(&mut bytes)?;
+            crate::file_manifest::write_installed_manifest(current_path, &bytes)?;
         }
 
         Ok(())

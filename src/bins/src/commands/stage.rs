@@ -4,7 +4,7 @@ use pretty_bytes_rust::pretty_bytes;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     fmt, fs,
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -16,10 +16,11 @@ use std::{
 };
 use velopack::{
     file_manifest::{
-        validate_relative_path, DeltaHeader, FileEntry, FileManifest, Sha256Hash, APP_ENTRY_PREFIX, DELTA_ENTRY_NAME, MANIFEST_ENTRY_NAME,
-        MANIFEST_FILE_NAME, PATCH_ENTRY_PREFIX, UPDATER_FILE_NAME, VERSION_FILE_NAME,
+        read_installed_manifest, validate_relative_path, write_installed_manifest, DeltaHeader, FileEntry, FileManifest, Sha256Hash,
+        APP_ENTRY_PREFIX, DELTA_ENTRY_NAME, MANIFEST_ENTRY_NAME, MANIFEST_FILE_NAME, PATCH_ENTRY_PREFIX, SYMLINK_SUFFIX, UPDATER_FILE_NAME,
+        VERSION_FILE_NAME,
     },
-    locator::{PARTIAL_EXTENSION, STAGED_APP_DIR, STAGED_ROOT_DIR},
+    locator::{app_version_file, PARTIAL_EXTENSION, STAGED_APP_DIR, STAGED_ROOT_DIR},
 };
 use walkdir::WalkDir;
 use zip::ZipArchive;
@@ -84,8 +85,7 @@ pub fn stage<P: AsRef<Path>>(old_dir: &Path, deltas: &[P], output_dir: &Path) ->
     }
     let partial_dir = partial_dir_for(output_dir)?;
     check_output_dir(old_dir, output_dir, &partial_dir)?;
-    #[cfg(target_os = "windows")]
-    super::apply_windows_impl::check_same_volume(output_dir.parent().unwrap_or(output_dir), old_dir)?;
+    shared::check_same_volume(output_dir.parent().unwrap_or(output_dir), old_dir)?;
 
     let chain = Chain::load(old_dir, deltas)?;
     let plan = chain.plan()?;
@@ -203,6 +203,46 @@ fn join_relative(root: &Path, relative: &str) -> PathBuf {
     path
 }
 
+/// The path of the link a symlink entry stands for, or None if `path` is a plain file.
+fn link_path(path: &str) -> Option<&str> {
+    path.strip_suffix(SYMLINK_SUFFIX)
+}
+
+/// Reads an installed symbolic link as the entry text a package holds for it: its target with `/` separators, and a
+/// trailing `/` when it points at a folder.
+fn read_link_entry(path: &Path) -> io::Result<Vec<u8>> {
+    let target = fs::read_link(path)?;
+    let mut text = target.to_string_lossy().replace('\\', "/");
+    if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        text.push('/');
+    }
+    Ok(text.into_bytes())
+}
+
+/// Reads an installed file, or the link a symlink entry stands for.
+fn read_installed(old_dir: &Path, path: &str) -> io::Result<Vec<u8>> {
+    match link_path(path) {
+        Some(link) => read_link_entry(&join_relative(old_dir, link)),
+        None => fs::read(join_relative(old_dir, path)),
+    }
+}
+
+/// Creates the link a symlink entry stands for. The entry text is its target, with a trailing `/` for a folder.
+#[cfg(unix)]
+fn create_link(link: &Path, entry: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(entry).map_err(|_| anyhow!("The target of link {:?} is not UTF-8.", link))?;
+    let target = text.trim_end_matches('/');
+    if target.is_empty() || target.starts_with('/') {
+        bail!("Link {:?} has the target '{}', which is not a relative path.", link, text);
+    }
+    std::os::unix::fs::symlink(target, link).with_context(|| format!("Failed to create link {:?}", link))
+}
+
+#[cfg(windows)]
+fn create_link(link: &Path, _entry: &[u8]) -> Result<()> {
+    bail!("Link {:?} cannot be staged: packages made on Windows read links through.", link)
+}
+
 /// The name a package file takes at the install root: the updater, and launcher stubs without their suffix. An
 /// installed app folder holds neither.
 fn root_name(path: &str) -> Option<String> {
@@ -316,6 +356,8 @@ enum Destination {
     App,
     /// The install root, under this name.
     Root(String),
+    /// A symbolic link in the new app folder, at this path.
+    Link(String),
 }
 
 struct Job<'a> {
@@ -349,9 +391,8 @@ impl Chain {
             deltas.push(delta);
         }
 
-        let old_manifest_path = old_dir.join(MANIFEST_FILE_NAME);
-        let old_manifest = if old_manifest_path.is_file() {
-            let bytes = fs::read(&old_manifest_path)?;
+        let installed = read_installed_manifest(old_dir).with_context(|| format!("Failed to read the file manifest of {:?}", old_dir))?;
+        let old_manifest = if let Some(bytes) = installed {
             let hash = Sha256Hash::of(&bytes);
             if hash != headers[0].base_manifest_sha256 {
                 bail!(
@@ -361,9 +402,9 @@ impl Chain {
                     hash
                 );
             }
-            Some(FileManifest::parse(&bytes).with_context(|| format!("Installed manifest {:?}", old_manifest_path))?)
+            Some(FileManifest::parse(&bytes).with_context(|| format!("The installed manifest of {:?}", old_dir))?)
         } else {
-            info!("{:?} has no {}; the base of the first delta is not checked.", old_dir, MANIFEST_FILE_NAME);
+            info!("{:?} has no file manifest; the base of the first delta is not checked.", old_dir);
             None
         };
 
@@ -425,6 +466,21 @@ impl Chain {
                         );
                     }
                     Destination::Root(name)
+                }
+                None if link_path(&entry.path).is_some() => {
+                    let link = link_path(&entry.path).unwrap_or_default();
+                    if let Source::Old = source {
+                        match read_link_entry(&join_relative(&self.old_dir, link)) {
+                            Ok(text) if text.len() as u64 == entry.size => {}
+                            Ok(text) => bail!(
+                                "Installed link '{}' points at '{}', the new version expects it unchanged.",
+                                link,
+                                String::from_utf8_lossy(&text)
+                            ),
+                            Err(_) => bail!("Installed link '{}' is missing, and no delta carries it.", link),
+                        }
+                    }
+                    Destination::Link(link.to_string())
                 }
                 None => {
                     if let Source::Old = source {
@@ -514,6 +570,11 @@ impl Chain {
     fn size_at(&self, path: &str, version: usize) -> Result<u64> {
         if let Some(entry) = self.expected_at(path, version) {
             return Ok(entry.size);
+        }
+        if let Some(link) = link_path(path) {
+            return Ok(read_link_entry(&join_relative(&self.old_dir, link))
+                .with_context(|| format!("Installed link '{}', the base of a patch, is missing.", link))?
+                .len() as u64);
         }
         let old_path = join_relative(&self.old_dir, path);
         Ok(fs::metadata(&old_path)
@@ -667,7 +728,7 @@ fn execute(chain: &Chain, plan: &Plan, staging_dir: &Path) -> Result<StageSummar
     let temp_dir = staging_dir.join(TEMP_DIR);
 
     fs::create_dir(&app_dir)?;
-    let to_root = plan.jobs.iter().filter(|j| j.destination != Destination::App).count();
+    let to_root = plan.jobs.iter().filter(|j| matches!(j.destination, Destination::Root(_))).count();
     if to_root > 0 {
         fs::create_dir(&root_dir)?;
     }
@@ -678,10 +739,13 @@ fn execute(chain: &Chain, plan: &Plan, staging_dir: &Path) -> Result<StageSummar
 
     let mut folders = BTreeSet::new();
     for job in &plan.jobs {
-        if job.destination == Destination::App {
-            if let Some((parent, _)) = job.entry.path.rsplit_once('/') {
-                folders.insert(parent);
-            }
+        let in_app = match &job.destination {
+            Destination::App => Some(job.entry.path.as_str()),
+            Destination::Link(link) => Some(link.as_str()),
+            Destination::Root(_) => None,
+        };
+        if let Some((parent, _)) = in_app.and_then(|p| p.rsplit_once('/')) {
+            folders.insert(parent);
         }
     }
     for folder in folders {
@@ -701,7 +765,8 @@ fn execute(chain: &Chain, plan: &Plan, staging_dir: &Path) -> Result<StageSummar
     if needs_temp {
         fs::remove_dir_all(&executor.temp_dir)?;
     }
-    fs::write(executor.app_dir.join(MANIFEST_FILE_NAME), &chain.deltas.last().unwrap().manifest_bytes)?;
+    write_installed_manifest(&executor.app_dir, &chain.deltas.last().unwrap().manifest_bytes)
+        .with_context(|| format!("Failed to store the file manifest of {:?}", executor.app_dir))?;
     check_output_tree(staging_dir, plan)?;
     check_version_manifest(&executor.app_dir)?;
 
@@ -718,17 +783,21 @@ fn execute(chain: &Chain, plan: &Plan, staging_dir: &Path) -> Result<StageSummar
     })
 }
 
-/// The staging folder must hold exactly the planned files plus the manifest.
+/// The staging folder must hold exactly the planned files and links, plus the manifest where it is a file.
 fn check_output_tree(staging_dir: &Path, plan: &Plan) -> Result<()> {
-    let mut expected: HashSet<String> = plan
+    // each expected path, and whether it is a link
+    let mut expected: HashMap<String, bool> = plan
         .jobs
         .iter()
         .map(|j| match &j.destination {
-            Destination::App => format!("{}/{}", STAGED_APP_DIR, j.entry.path),
-            Destination::Root(name) => format!("{}/{}", STAGED_ROOT_DIR, name),
+            Destination::App => (format!("{}/{}", STAGED_APP_DIR, j.entry.path), false),
+            Destination::Root(name) => (format!("{}/{}", STAGED_ROOT_DIR, name), false),
+            Destination::Link(link) => (format!("{}/{}", STAGED_APP_DIR, link), true),
         })
         .collect();
-    expected.insert(format!("{}/{}", STAGED_APP_DIR, MANIFEST_FILE_NAME));
+    if cfg!(not(target_os = "macos")) {
+        expected.insert(format!("{}/{}", STAGED_APP_DIR, MANIFEST_FILE_NAME), false);
+    }
     let mut found = 0usize;
     for entry in WalkDir::new(staging_dir).min_depth(1).follow_links(false) {
         let entry = entry?;
@@ -741,7 +810,12 @@ fn check_output_tree(staging_dir: &Path, plan: &Plan) -> Result<()> {
             .map(|c| c.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        if !entry.file_type().is_file() || !expected.contains(&relative) {
+        let kind_matches = match expected.get(&relative) {
+            Some(true) => entry.file_type().is_symlink(),
+            Some(false) => entry.file_type().is_file(),
+            None => false,
+        };
+        if !kind_matches {
             bail!("The output holds '{}', which the new version does not list.", relative);
         }
         found += 1;
@@ -752,9 +826,9 @@ fn check_output_tree(staging_dir: &Path, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// Applying a staged update reads the new version from `app/pkg.version`, so it must be there and parse.
+/// Applying a staged update reads the new version from its app folder's `pkg.version`, so it must be there and parse.
 fn check_version_manifest(app_dir: &Path) -> Result<()> {
-    let path = app_dir.join(VERSION_FILE_NAME);
+    let path = app_version_file(app_dir);
     let text = fs::read_to_string(&path).with_context(|| format!("The new version has no readable {}", VERSION_FILE_NAME))?;
     let manifest =
         velopack::bundle::read_manifest_from_string(&text).with_context(|| format!("The new version's {} does not parse", VERSION_FILE_NAME))?;
@@ -767,12 +841,17 @@ impl Executor<'_> {
         match &job.destination {
             Destination::App => join_relative(&self.app_dir, &job.entry.path),
             Destination::Root(name) => self.root_dir.join(name),
+            Destination::Link(link) => join_relative(&self.app_dir, link),
         }
     }
 
     fn run(&self, job: &Job) -> Result<()> {
+        if let Destination::Link(_) = &job.destination {
+            return self.run_link(job);
+        }
         let path = &job.entry.path;
-        let mut out = OutputFile::create(&self.destination_path(job))?;
+        let destination = self.destination_path(job);
+        let mut out = OutputFile::create(&destination)?;
         match &job.source {
             Source::Old => {
                 self.copy_unchanged(path, &mut out)
@@ -799,6 +878,43 @@ impl Executor<'_> {
                 self.counters.patched.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // a full package extracts every file with mode 755, and a staged update matches it
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("Failed to set the mode of {:?}", destination))?;
+        }
+        self.counters.bytes.fetch_add(job.entry.size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Builds a link's entry text the way a file's contents are built, checks it, and creates the link.
+    fn run_link(&self, job: &Job) -> Result<()> {
+        let path = &job.entry.path;
+        let (bytes, counter, what) = match &job.source {
+            Source::Old => (
+                read_installed(&self.chain.old_dir, path).with_context(|| format!("Failed to read the installed link '{}'", path))?,
+                &self.counters.copied,
+                "Installed link",
+            ),
+            Source::Whole { delta, index } => {
+                let mut bytes = Vec::with_capacity(job.entry.size as usize);
+                self.extract(*delta, *index, &mut bytes)
+                    .with_context(|| format!("Failed to extract '{}'", path))?;
+                (bytes, &self.counters.extracted, "Extracted link")
+            }
+            Source::Patch { delta, index, base } => {
+                let dict = self.materialize(path, base, *delta)?;
+                let mut bytes = Vec::with_capacity(job.entry.size as usize);
+                self.apply_patch(*delta, *index, &dict, job.entry.size, &mut bytes)
+                    .with_context(|| format!("Failed to patch '{}'", path))?;
+                (bytes, &self.counters.patched, "Patched link")
+            }
+        };
+        verify(path, job.entry, Sha256Hash::of(&bytes), bytes.len() as u64, what)?;
+        create_link(&self.destination_path(job), &bytes)?;
+        counter.fetch_add(1, Ordering::Relaxed);
         self.counters.bytes.fetch_add(job.entry.size, Ordering::Relaxed);
         Ok(())
     }
@@ -829,7 +945,7 @@ impl Executor<'_> {
         let expected = self.chain.expected_at(path, version);
         match source {
             Source::Old => {
-                let bytes = fs::read(join_relative(&self.chain.old_dir, path))
+                let bytes = read_installed(&self.chain.old_dir, path)
                     .with_context(|| format!("Failed to read installed file '{}', the base of a patch", path))?;
                 if let Some(expected) = expected {
                     verify(path, expected, Sha256Hash::of(&bytes), bytes.len() as u64, "Installed file")?;

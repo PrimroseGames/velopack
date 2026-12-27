@@ -84,6 +84,50 @@ pub fn available_space(path: &Path) -> Option<u64> {
     Some(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
+/// The volume holding `path`, read from its deepest existing ancestor; None if it cannot be read.
+#[cfg(windows)]
+fn volume_of(path: &Path) -> Option<String> {
+    let path = existing_ancestor(path)?;
+    let wide = velopack::wide_strings::string_to_wide(&path);
+    let mut buffer = vec![0u16; 1024];
+    unsafe { ::windows::Win32::Storage::FileSystem::GetVolumePathNameW(wide.as_pcwstr(), &mut buffer) }.ok()?;
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]).to_lowercase())
+}
+
+/// The device holding `path`, read from its deepest existing ancestor; None if it cannot be read.
+#[cfg(unix)]
+fn volume_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(std::fs::metadata(existing_ancestor(path)?).ok()?.dev())
+}
+
+fn existing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    let mut path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    while !path.exists() {
+        path = path.parent()?.to_path_buf();
+    }
+    Some(path)
+}
+
+/// A staged update is moved into place by renaming, which cannot cross volumes.
+pub fn check_same_volume(staged: &Path, installed: &Path) -> Result<()> {
+    if let (Some(a), Some(b)) = (volume_of(staged), volume_of(installed)) {
+        if a != b {
+            anyhow::bail!(
+                "The staged update {:?} is on another volume than the app {:?}, so it cannot be moved into place.",
+                staged,
+                installed
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Returns true if the directory does not exist, is marked dead, or is effectively empty: it holds nothing but a
 /// leftover `Update.exe` and/or `.dead` marker (e.g. the uninstaller exited before its self-delete was scheduled).
 pub fn is_dir_empty<P: AsRef<Path>>(path: P) -> bool {

@@ -3,8 +3,7 @@ use anyhow::{bail, Context, Result};
 use std::{
     ffi::OsString,
     fs,
-    os::windows::ffi::OsStringExt,
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 use velopack::{
@@ -143,7 +142,7 @@ fn apply_impl(
     let new_dir = temp_path_new.clone().unwrap_or_else(|| update_path.join(STAGED_APP_DIR));
 
     if let Prepared::Staged = prepared {
-        check_same_volume(&new_dir, &current_dir)?;
+        shared::check_same_volume(&new_dir, &current_dir)?;
     }
 
     // open a dialog showing progress...
@@ -231,7 +230,7 @@ fn apply_impl(
     reporter.close();
     remove_temp_dirs(action.is_ok(), temp_path_new.as_deref(), &temp_path_old);
     action?;
-    remove_applied_update(&old_locator.get_packages_dir(), update_path);
+    super::remove_applied_update(&old_locator.get_packages_dir(), update_path);
     Ok(new_locator)
 }
 
@@ -338,51 +337,10 @@ fn copy_staged_root_files(staged_root: &Path, root_path: &Path) {
     }
 }
 
-/// Deletes an applied update: a staged folder wherever it is, a package only from the packages directory.
-fn remove_applied_update(packages_dir: &Path, update_path: &Path) {
-    let result = if update_path.is_dir() {
-        remove_dir_all::remove_dir_all(update_path)
-    } else if update_path
-        .parent()
-        .is_some_and(|p| same_file::is_same_file(p, packages_dir).unwrap_or(false))
-    {
-        fs::remove_file(update_path)
-    } else {
-        info!("Leaving {:?} in place, it is not in the packages directory.", update_path);
-        return;
-    };
-    match result {
-        Ok(()) => info!("Removed the applied update {:?}", update_path),
-        Err(e) => warn!("Failed to remove the applied update {:?}: {}", update_path, e),
-    }
-}
-
-fn volume_path(path: &Path) -> Option<PathBuf> {
-    let wide = velopack::wide_strings::string_to_wide(path);
-    let mut buffer = vec![0u16; 1024];
-    unsafe { ::windows::Win32::Storage::FileSystem::GetVolumePathNameW(wide.as_pcwstr(), &mut buffer) }.ok()?;
-    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
-    Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
-}
-
-/// A staged update is moved into place by renaming, which cannot cross volumes.
-pub(crate) fn check_same_volume(staged_app: &Path, current_dir: &Path) -> Result<()> {
-    if let (Some(a), Some(b)) = (volume_path(staged_app), volume_path(current_dir)) {
-        if !a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
-            bail!(
-                "The staged update {:?} is on volume {:?} and the app on {:?}, so it cannot be moved into place.",
-                staged_app,
-                a,
-                b
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_base(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("velopack_apply_test_{}_{}", name, std::process::id()));
@@ -426,7 +384,7 @@ mod tests {
         fs::write(staged.join(STAGED_ROOT_DIR).join("App.exe"), "stub").unwrap();
         fs::create_dir_all(tmp_old.parent().unwrap()).unwrap();
 
-        check_same_volume(&staged.join(STAGED_APP_DIR), &current).unwrap();
+        shared::check_same_volume(&staged.join(STAGED_APP_DIR), &current).unwrap();
         replace_current_dir(&current, &tmp_old, &staged.join(STAGED_APP_DIR), 10).unwrap();
 
         assert_eq!(fs::read_to_string(current.join("pkg.version")).unwrap(), "new");
@@ -513,28 +471,4 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn test_remove_applied_update_only_removes_packages_from_the_packages_dir() {
-        let base = temp_base("remove");
-        let packages = base.join("packages");
-        let elsewhere = base.join("elsewhere");
-        fs::create_dir_all(&packages).unwrap();
-        fs::create_dir_all(&elsewhere).unwrap();
-        let in_packages = packages.join("App-2.0.0-full.nupkg");
-        let outside = elsewhere.join("App-2.0.0-full.nupkg");
-        let staged = packages.join("App-3.0.0-full.staged");
-        fs::write(&in_packages, "pkg").unwrap();
-        fs::write(&outside, "pkg").unwrap();
-        fs::create_dir_all(staged.join(STAGED_ROOT_DIR)).unwrap();
-        fs::write(staged.join(STAGED_ROOT_DIR).join("App.exe"), "stub").unwrap();
-
-        remove_applied_update(&packages, &in_packages);
-        remove_applied_update(&packages, &outside);
-        remove_applied_update(&packages, &staged);
-        assert!(!in_packages.exists());
-        assert!(outside.exists());
-        assert!(!staged.exists());
-
-        let _ = fs::remove_dir_all(&base);
-    }
 }

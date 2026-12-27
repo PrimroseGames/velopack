@@ -26,6 +26,90 @@ pub const UPDATER_ENTRY_NAME: &str = "lib/app/Update.exe";
 pub const APP_ENTRY_PREFIX: &str = "lib/app/";
 /// Prefix of the patches in a delta package.
 pub const PATCH_ENTRY_PREFIX: &str = "patch/";
+/// Suffix of an app entry that stands for a symbolic link. The entry holds the link's relative target, ending in `/`
+/// when it points at a folder.
+pub const SYMLINK_SUFFIX: &str = ".__symlink";
+/// Extended attribute of an installed macOS .app holding its file manifest. Any file added to a signed bundle breaks its
+/// seal, so the manifest is kept on the bundle folder itself.
+#[cfg(target_os = "macos")]
+pub const MANIFEST_XATTR_NAME: &str = "com.velopack.pkg-manifest";
+
+/// Reads the file manifest an installed app folder keeps, or None if it has none. It is `pkg.manifest` in the folder,
+/// and on macOS an extended attribute of the .app.
+pub fn read_installed_manifest(app_dir: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        xattr::get(app_dir, MANIFEST_XATTR_NAME)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match std::fs::read(app_dir.join(MANIFEST_FILE_NAME)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Stores the file manifest of an installed or staged app folder where [read_installed_manifest] finds it.
+pub fn write_installed_manifest(app_dir: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        xattr::set(app_dir, MANIFEST_XATTR_NAME, bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::write(app_dir.join(MANIFEST_FILE_NAME), bytes)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod xattr {
+    use std::{ffi::CString, io, os::unix::ffi::OsStrExt, path::Path};
+
+    fn c_string(bytes: &[u8]) -> io::Result<CString> {
+        CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path or name holds a NUL byte"))
+    }
+
+    pub fn get(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let path = c_string(path.as_os_str().as_bytes())?;
+        let name = c_string(name.as_bytes())?;
+        loop {
+            let size = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+            if size < 0 {
+                return missing_or(io::Error::last_os_error());
+            }
+            let mut buffer = vec![0u8; size as usize];
+            let read = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), 0, 0) };
+            if read < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ERANGE) {
+                    continue; // it grew between the two reads
+                }
+                return missing_or(e);
+            }
+            buffer.truncate(read as usize);
+            return Ok(Some(buffer));
+        }
+    }
+
+    pub fn set(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+        let path = c_string(path.as_os_str().as_bytes())?;
+        let name = c_string(name.as_bytes())?;
+        if unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn missing_or(e: io::Error) -> io::Result<Option<Vec<u8>>> {
+        if e.raw_os_error() == Some(libc::ENOATTR) {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    }
+}
 
 const MANIFEST_HEADER: &str = "pkgmanifest 1";
 const DELTA_HEADER: &str = "pkgdelta 1";

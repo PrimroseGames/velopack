@@ -85,6 +85,7 @@ public class StagedDeltaUpdateTests
     [InlineData("stage-throws")]
     public async Task FullReleaseIsDownloadedWhenDeltasCannotBeStaged(string reason)
     {
+        Assert.SkipWhen(reason == "no-manifest" && VelopackRuntimeInfo.IsOSX, "A macOS app is staged without an installed manifest.");
         using var logger = _output.BuildLoggerFor<StagedDeltaUpdateTests>();
         using var install = new Install(logger.ToVelopackLogger(), withManifest: reason != "no-manifest", withUpdateExe: reason != "no-updater");
         install.AddStandardFeed(largeDelta: reason == "too-large");
@@ -125,7 +126,12 @@ public class StagedDeltaUpdateTests
         Assert.False(Directory.Exists(install.StagedDir("1.2.0")));
         Assert.Equal([Path.Combine(install.PackagesDir, "MyCoolApp-1.2.0-full.nupkg")], Directory.GetFiles(install.PackagesDir, "*.nupkg"));
         Assert.Empty(Directory.GetFileSystemEntries(install.PackagesDir, "*.partial"));
-        Assert.Equal("full updater 1.2.0", File.ReadAllText(install.UpdateExe));
+        // a macOS updater sits inside the bundle and is replaced with it
+        if (VelopackRuntimeInfo.IsWindows) {
+            Assert.Equal("full updater 1.2.0", File.ReadAllText(install.UpdateExe));
+        } else {
+            Assert.Equal(reason != "no-updater", File.Exists(install.UpdateExe));
+        }
         Assert.Equal("1.2.0", um.UpdatePendingRestart?.Version.ToString());
     }
 
@@ -340,17 +346,37 @@ public class StagedDeltaUpdateTests
         public FakeReleaseSource Source { get; }
         public RecordingLocator Locator { get; }
 
+        /// <summary>
+        /// On Windows, a root holding Update.exe and the current folder. On macOS, a .app holding the updater, whose
+        /// manifest is not a file, with the packages folder beside it.
+        /// </summary>
         public Install(IVelopackLogger log, bool withManifest = true, bool withUpdateExe = true)
         {
-            _temp = TempUtil.GetTempDirectory(out Root);
-            PackagesDir = Directory.CreateDirectory(Path.Combine(Root, "packages")).FullName;
-            AppDir = Directory.CreateDirectory(Path.Combine(Root, "current")).FullName;
-            UpdateExe = Path.Combine(Root, "Update.exe");
-            File.WriteAllText(Path.Combine(AppDir, "pkg.version"), Nuspec("1.0.0"));
-            if (withManifest) File.WriteAllText(Path.Combine(AppDir, "pkg.manifest"), "pkgmanifest 1\n");
+            _temp = TempUtil.GetTempDirectory(out var temp);
+            PackagesDir = Directory.CreateDirectory(Path.Combine(temp, "packages")).FullName;
+            string contentDir;
+            if (VelopackRuntimeInfo.IsOSX) {
+                Root = AppDir = Directory.CreateDirectory(Path.Combine(temp, AppId + ".app")).FullName;
+                contentDir = Directory.CreateDirectory(Path.Combine(Root, "Contents", "MacOS")).FullName;
+                UpdateExe = Path.Combine(contentDir, "UpdateMac");
+            } else {
+                Root = temp;
+                AppDir = contentDir = Directory.CreateDirectory(Path.Combine(Root, "current")).FullName;
+                UpdateExe = Path.Combine(Root, "Update.exe");
+                if (withManifest) File.WriteAllText(Path.Combine(AppDir, "pkg.manifest"), "pkgmanifest 1\n");
+            }
+
+            WriteVersion(AppDir, Nuspec("1.0.0"));
             if (withUpdateExe) File.WriteAllText(UpdateExe, "old updater");
             Source = new FakeReleaseSource(_files);
-            Locator = new RecordingLocator(AppId, "1.0.0", PackagesDir, AppDir, Root, UpdateExe, log);
+            Locator = new RecordingLocator(AppId, "1.0.0", PackagesDir, contentDir, Root, UpdateExe, log);
+        }
+
+        private static void WriteVersion(string appDir, string nuspec)
+        {
+            var path = CoreUtil.GetAppVersionFile(appDir);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, nuspec);
         }
 
         public void AddStandardFeed(bool largeDelta = false)
@@ -384,7 +410,7 @@ public class StagedDeltaUpdateTests
         {
             var dir = StagedDir(version);
             var app = Directory.CreateDirectory(Path.Combine(dir, "app"));
-            File.WriteAllText(Path.Combine(app.FullName, "pkg.version"), Nuspec(version, releaseNotes));
+            WriteVersion(app.FullName, Nuspec(version, releaseNotes));
             return dir;
         }
 

@@ -47,6 +47,10 @@
       <_HostRustAsset Include="update;setup;stub" />
       <None Include="@(_HostRustAsset->'$(MSBuildThisFileDirectory)..\target\release\%(Identity).exe')" Condition="Exists('$(MSBuildThisFileDirectory)..\target\release\%(_HostRustAsset.Identity).exe') And !Exists('$(MSBuildThisFileDirectory)..\target\release\%(_HostRustAsset.Identity)_x64.exe')" Pack="true" PackagePath="vendor\%(_HostRustAsset.Identity)_x64.exe" />
     </ItemGroup>
+    <!-- A cargo build on macOS names its updater 'update'. -->
+    <ItemGroup Condition=" '$(PackRustAssets)' == 'true' And $([MSBuild]::IsOSPlatform('OSX')) ">
+      <None Include="$(MSBuildThisFileDirectory)..\target\release\update" Condition="Exists('$(MSBuildThisFileDirectory)..\target\release\update') And !Exists('$(MSBuildThisFileDirectory)..\target\release\UpdateMac')" Pack="true" PackagePath="vendor\UpdateMac" />
+    </ItemGroup>
   </Target>
 
   <!--<Target Name="CleanPackageOutput" BeforeTargets="Build" Condition=" '$(VelopackPackageId)' != '' ">

@@ -240,6 +240,19 @@ impl VelopackLocator {
         self.paths.CurrentBinaryDir.clone()
     }
 
+    /// Returns the folder that holds what a package's `lib/app/` holds: the .app bundle on macOS, the current binary
+    /// directory elsewhere. Deltas are staged against it.
+    pub fn get_installed_app_dir(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            self.paths.RootAppDir.clone()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.paths.CurrentBinaryDir.clone()
+        }
+    }
+
     /// Returns a clone of the current app's manifest.
     pub fn get_manifest(&self) -> Manifest {
         self.manifest.clone()
@@ -691,9 +704,22 @@ impl LocalUpdate {
     }
 }
 
+/// Where the version manifest sits in an app folder laid out as a package's `lib/app/`: inside `Contents/Resources` of a
+/// macOS .app, at the top elsewhere.
+pub fn app_version_file(app_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        app_dir.join("Contents").join("Resources").join(VERSION_FILE_NAME)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app_dir.join(VERSION_FILE_NAME)
+    }
+}
+
 /// Reads the version manifest of a staged update folder.
 pub fn read_staged_manifest(staged_dir: &Path) -> Result<Manifest, Error> {
-    read_current_manifest(&staged_dir.join(STAGED_APP_DIR).join(VERSION_FILE_NAME))
+    read_current_manifest(&app_version_file(&staged_dir.join(STAGED_APP_DIR)))
 }
 
 /// Returns every readable full package (`*-full.nupkg`) and staged update folder (`*.staged`) in the given
@@ -802,7 +828,9 @@ pub(crate) mod test_support {
         let path = dir.join(format!("{}-{}-full.staged", id, version));
         let app = path.join(super::STAGED_APP_DIR);
         std::fs::create_dir_all(&app).unwrap();
-        std::fs::write(app.join(super::VERSION_FILE_NAME), test_nuspec(id, version)).unwrap();
+        let version_file = super::app_version_file(&app);
+        std::fs::create_dir_all(version_file.parent().unwrap()).unwrap();
+        std::fs::write(version_file, test_nuspec(id, version)).unwrap();
         path
     }
 }
@@ -850,7 +878,7 @@ fn test_find_local_updates_ignores_partial_and_garbage() {
     // a staged folder with no version manifest, and one whose manifest does not parse
     std::fs::create_dir_all(dir.join("TestApp-7.0.0-full.staged").join("app")).unwrap();
     let bad = write_test_staged(dir, "TestApp", "8.0.0");
-    std::fs::write(bad.join("app").join(VERSION_FILE_NAME), b"<package/>").unwrap();
+    std::fs::write(app_version_file(&bad.join("app")), b"<package/>").unwrap();
     // a file named like a staged folder
     std::fs::write(dir.join("TestApp-9.0.0-full.staged"), b"abc").unwrap();
     // a delta package

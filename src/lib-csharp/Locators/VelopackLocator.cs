@@ -186,7 +186,7 @@ namespace Velopack.Locators
 
         private static VelopackAsset? ReadStagedUpdate(string stagedDir)
         {
-            var versionFile = Path.Combine(stagedDir, CoreUtil.StagedAppDirName, CoreUtil.SpecVersionFileName);
+            var versionFile = CoreUtil.GetAppVersionFile(Path.Combine(stagedDir, CoreUtil.StagedAppDirName));
             var manifest = PackageManifest.ParseFromFile(versionFile);
             return new VelopackAsset {
                 PackageId = manifest.Id,

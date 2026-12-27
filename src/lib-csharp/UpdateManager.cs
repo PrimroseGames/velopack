@@ -194,7 +194,7 @@ namespace Velopack
         protected virtual UpdateInfo CreateDeltaUpdateStrategy(VelopackAsset[] feed, VelopackAsset? installedRelease, VelopackAsset latestRemoteFull)
         {
             if (!SupportsDeltaUpdates) {
-                Log.Info("Delta updates are only used on Windows, so the full release will be downloaded.");
+                Log.Info("Delta updates are only used on Windows and macOS, so the full release will be downloaded.");
                 return new UpdateInfo(latestRemoteFull, false);
             }
 
@@ -308,8 +308,11 @@ namespace Velopack
             }
         }
 
-        /// <summary> Delta updates are staged next to the install, which only the Windows updater can apply. </summary>
-        internal virtual bool SupportsDeltaUpdates => VelopackRuntimeInfo.IsWindows;
+        /// <summary> Delta updates are staged next to the install, which the Windows and macOS updaters can apply. </summary>
+        internal virtual bool SupportsDeltaUpdates => VelopackRuntimeInfo.IsWindows || VelopackRuntimeInfo.IsOSX;
+
+        /// <summary> The folder holding what a package's lib/app/ holds: the .app bundle on macOS, the current folder elsewhere. </summary>
+        private string? InstalledAppDir => VelopackRuntimeInfo.IsOSX ? Locator.RootAppDir : Locator.AppContentDir;
 
         // a stage rewrites and re-verifies the whole app folder; this only catches a hung updater
         private static readonly TimeSpan StageTimeout = TimeSpan.FromMinutes(30);
@@ -323,7 +326,7 @@ namespace Velopack
             }
 
             if (!SupportsDeltaUpdates) {
-                Log.Info("Delta updates are only used on Windows, so the full release will be downloaded.");
+                Log.Info("Delta updates are only used on Windows and macOS, so the full release will be downloaded.");
                 return false;
             }
 
@@ -341,8 +344,10 @@ namespace Velopack
             }
 
             try {
-                var appDir = Locator.AppContentDir;
-                if (appDir == null || !File.Exists(Path.Combine(appDir, CoreUtil.FileManifestFileName))) {
+                // a macOS .app keeps its manifest as an attribute, and one copied from a disk image or zip has none;
+                // staging checks every file it reuses, so it needs none there
+                var appDir = InstalledAppDir;
+                if (appDir == null || (VelopackRuntimeInfo.IsWindows && !File.Exists(Path.Combine(appDir, CoreUtil.FileManifestFileName)))) {
                     Log.Info($"The installed app has no {CoreUtil.FileManifestFileName}, so the full release will be downloaded.");
                     return false;
                 }
@@ -479,7 +484,7 @@ namespace Velopack
             var args = new List<string> {
                 "stage",
                 "--old-dir",
-                Path.GetFullPath(Locator.AppContentDir!),
+                Path.GetFullPath(InstalledAppDir!),
             };
 
             foreach (var x in releasesToDownload) {
@@ -500,7 +505,7 @@ namespace Velopack
                 throw new Exception($"stage process failed with exit code {exitCode}.");
             }
 
-            if (!File.Exists(Path.Combine(stagedDir, CoreUtil.StagedAppDirName, CoreUtil.SpecVersionFileName))) {
+            if (!File.Exists(CoreUtil.GetAppVersionFile(Path.Combine(stagedDir, CoreUtil.StagedAppDirName)))) {
                 throw new DirectoryNotFoundException($"stage process succeeded but '{stagedDir}' holds no {CoreUtil.SpecVersionFileName}.");
             }
 

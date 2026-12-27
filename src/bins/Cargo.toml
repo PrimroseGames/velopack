@@ -51,6 +51,7 @@ lazy_static.workspace = true
 strum.workspace = true
 glob.workspace = true
 remove_dir_all.workspace = true
+same-file.workspace = true
 time.workspace = true
 os_info.workspace = true
 bitflags.workspace = true
@@ -98,7 +99,6 @@ windows = { workspace = true, features = [
 webview2-com-sys.workspace = true
 libloading.workspace = true
 strsim.workspace = true
-same-file.workspace = true
 winreg.workspace = true
 # filelocksmith.workspace = true
 

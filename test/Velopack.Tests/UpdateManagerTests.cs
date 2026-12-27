@@ -391,7 +391,7 @@ public class UpdateManagerTests
         Assert.False(info.IsDowngrade);
         Assert.NotNull(info);
         Assert.True(new SemanticVersion(1, 2, 0) == info.TargetFullRelease.Version);
-        Assert.Equal(VelopackRuntimeInfo.IsWindows ? 2 : 0, info.DeltasToTarget.Count());
+        Assert.Equal(VelopackRuntimeInfo.IsWindows || VelopackRuntimeInfo.IsOSX ? 2 : 0, info.DeltasToTarget.Count());
     }
 
     [Fact]
@@ -477,7 +477,7 @@ public class UpdateManagerTests
         Assert.NotNull(info);
         Assert.False(info.IsDowngrade);
         Assert.True(new SemanticVersion(1, 2, 0) == info.TargetFullRelease.Version);
-        if (VelopackRuntimeInfo.IsWindows) {
+        if (VelopackRuntimeInfo.IsWindows || VelopackRuntimeInfo.IsOSX) {
             Assert.Equal(["1.1.0", "1.2.0"], info.DeltasToTarget.Select(d => d.Version.ToString()));
             Assert.Equal("MyCoolApp-1.0.0.nupkg", info.BaseRelease?.FileName);
         } else {

@@ -28,6 +28,17 @@ namespace Velopack.Util
         /// <summary>Zip entry name of the Windows updater in a package.</summary>
         public const string UpdaterEntryName = "lib/app/" + UpdaterFileName;
 
+        /// <summary>
+        /// Where the version manifest sits in a folder laid out as a package's lib/app/: inside Contents/Resources of a
+        /// macOS .app, at the top elsewhere.
+        /// </summary>
+        public static string GetAppVersionFile(string appDir)
+        {
+            return VelopackRuntimeInfo.IsOSX
+                ? System.IO.Path.Combine(appDir, "Contents", "Resources", SpecVersionFileName)
+                : System.IO.Path.Combine(appDir, SpecVersionFileName);
+        }
+
         public static string GetVeloReleaseIndexName(string channel)
         {
             return $"releases.{channel ?? VelopackRuntimeInfo.SystemOs.GetOsShortName()}.json";
