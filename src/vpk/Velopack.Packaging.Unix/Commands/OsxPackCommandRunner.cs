@@ -130,17 +130,20 @@ public class OsxPackCommandRunner : PackageBuilder<OsxPackOptions, OsxPackOption
                     Thread.Sleep(100); // not sure why but things break without this
                 }
                 
-                // sign the rest of the .app with --deep to recursively sign
+                // sign the rest of the .app recursively, as --deep does
                 // this does not work 100% of the time, but it does work in a surprising number of cases so it is the default
                 // use --signDisableDeep to disable this behavior, which requires you to sign things before calling velopack
-                Log.Info("Code signing application bundle recursively (with --deep)...");
-                signProgress(90);
-                helper.CodeSign(Options.SignAppIdentity, entitlements, packDir, true, keychainPath);
-                signProgress(100);
+                helper.CodeSignBundle(Options.SignAppIdentity, entitlements, packDir, keychainPath, signProgress);
             }
         }
         
-        if (!string.IsNullOrEmpty(Options.SignAppIdentity) && !string.IsNullOrEmpty(Options.NotaryProfile)) {
+        if (!string.IsNullOrEmpty(Options.SignAppIdentity) && !string.IsNullOrEmpty(Options.NotaryProfile) && Options.Dmg) {
+            // the disk image's notarization covers the app inside it, so the app is not submitted on its own. Updates
+            // install without quarantine, so Gatekeeper never checks the app they unpack.
+            Log.Info("The application will be notarized with the disk image.");
+            InnerSign(progress);
+            progress(100);
+        } else if (!string.IsNullOrEmpty(Options.SignAppIdentity) && !string.IsNullOrEmpty(Options.NotaryProfile)) {
             var zipPath = Path.Combine(TempDir.FullName, "notarize.zip");
             InnerSign(CoreUtil.CreateProgressDelegate(progress, 0, 50));
             helper.CreateDittoZip(packDir, zipPath);
@@ -211,7 +214,7 @@ public class OsxPackCommandRunner : PackageBuilder<OsxPackOptions, OsxPackOption
             return Task.CompletedTask;
         }
 
-        // the app was signed and notarized above; the image around it gets its own signature and ticket
+        // the app was signed above; notarizing the image notarizes the app in it too
         var volumeName = Options.PackTitle ?? Options.PackId;
         helper.CreateDmg(packDir, volumeName, outputPath, Path.Combine(TempDir.FullName, "dmg_staging"));
         if (!string.IsNullOrEmpty(Options.SignAppIdentity)) {
@@ -219,6 +222,7 @@ public class OsxPackCommandRunner : PackageBuilder<OsxPackOptions, OsxPackOption
             if (!string.IsNullOrEmpty(Options.NotaryProfile)) {
                 helper.Notarize(outputPath, Options.NotaryProfile, Options.Keychain);
                 helper.Staple(outputPath);
+                helper.SpctlAssessDiskImage(outputPath);
             }
         }
 

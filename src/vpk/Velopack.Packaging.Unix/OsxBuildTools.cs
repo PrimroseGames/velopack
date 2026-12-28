@@ -16,7 +16,23 @@ public class OsxBuildTools
         Log = logger;
     }
 
+    // codesign makes one timestamp request per file it signs, so the files go out in batches several at a time
+    private const int SignBatchSize = 64;
+    private const int SignParallelism = 12;
+
+    // where --deep looks for nested code besides Contents/MacOS
+    private static readonly string[] OtherNestedCodeDirectories =
+        ["Frameworks", "SharedFrameworks", "PlugIns", "Helpers", "XPCServices", "Library"];
+
     public void CodeSign(string identity, string entitlements, string filePath, bool deep, string keychainPath)
+    {
+        string output = CodeSign(identity, entitlements, [filePath], deep, keychainPath);
+        if (!String.IsNullOrWhiteSpace(output)) {
+            Log.Info(output);
+        }
+    }
+
+    private string CodeSign(string identity, string entitlements, IReadOnlyCollection<string> filePaths, bool deep, string keychainPath)
     {
         if (!File.Exists(entitlements)) {
             throw new Exception("Could not find entitlements file at: " + entitlements);
@@ -41,15 +57,52 @@ public class OsxBuildTools
             args.Add(keychainPath);
         }
 
-        args.Add(filePath);
+        args.AddRange(filePaths);
 
-        Log.Debug($"Beginning codesign for package...");
+        Log.Debug($"Beginning codesign for {filePaths.Count} item(s)...");
         string output = Exe.InvokeAndThrowIfNonZero("codesign", args, null);
-        if (!String.IsNullOrWhiteSpace(output)) {
-            Log.Info(output);
+        Log.Debug("codesign completed successfully");
+        return output;
+    }
+
+    /// <summary>
+    /// Signs an .app and everything in it as <c>codesign --deep</c> does. Where all its nested code is in Contents/MacOS,
+    /// those files are signed in parallel batches and the bundle is sealed after them, which is much faster than --deep
+    /// signing one file at a time. A bundle with code anywhere else is signed with --deep.
+    /// </summary>
+    public void CodeSignBundle(string identity, string entitlements, string bundlePath, string keychainPath, Action<int> progress)
+    {
+        var contents = Path.Combine(bundlePath, "Contents");
+        var macos = Path.Combine(contents, "MacOS");
+        var otherCode = OtherNestedCodeDirectories.Select(d => Path.Combine(contents, d)).FirstOrDefault(Directory.Exists);
+        if (otherCode != null || !Directory.Exists(macos)) {
+            Log.Info("Code signing application bundle recursively (with --deep)...");
+            CodeSign(identity, entitlements, bundlePath, true, keychainPath);
+            progress(100);
+            return;
         }
 
-        Log.Debug("codesign completed successfully");
+        // the main executable is signed with the bundle, which needs the rest signed first. A link is sealed as a link,
+        // and the seal leaves .DS_Store out, as --deep does; codesign refuses to sign either.
+        var mainExe = Path.Combine(macos, Exe.InvokeAndThrowIfNonZero(
+            "plutil", ["-extract", "CFBundleExecutable", "raw", "-o", "-", Path.Combine(contents, "Info.plist")], null).Trim());
+        var files = Directory.EnumerateFiles(macos, "*", SearchOption.AllDirectories)
+            .Where(f => f != mainExe && Path.GetFileName(f) != ".DS_Store" && new FileInfo(f).LinkTarget == null)
+            .ToArray();
+        Log.Info($"Code signing {files.Length} files in the application bundle, {SignParallelism} batches at a time...");
+        int signed = 0;
+        Parallel.ForEach(
+            files.Chunk(SignBatchSize),
+            new ParallelOptions { MaxDegreeOfParallelism = SignParallelism },
+            batch => {
+                CodeSign(identity, entitlements, batch, false, keychainPath);
+                var done = Interlocked.Add(ref signed, batch.Length);
+                progress(Math.Min((int) (done * 90d / files.Length), 90));
+            });
+
+        Log.Info("Code signing application bundle...");
+        CodeSign(identity, entitlements, bundlePath, false, keychainPath);
+        progress(100);
     }
 
     public void SpctlAssessCode(string filePath)
@@ -62,6 +115,20 @@ public class OsxBuildTools
 
         Log.Info($"Verifying signature/notarization for code using spctl...");
         Log.Info(Exe.InvokeAndThrowIfNonZero("spctl", args2, null));
+    }
+
+    public void SpctlAssessDiskImage(string filePath)
+    {
+        var args = new List<string> {
+            "--assess",
+            "-vvv",
+            "-t", "open",
+            "--context", "context:primary-signature",
+            filePath
+        };
+
+        Log.Info($"Verifying signature/notarization for disk image using spctl...");
+        Log.Info(Exe.InvokeAndThrowIfNonZero("spctl", args, null));
     }
 
     public void SpctlAssessInstaller(string filePath)
